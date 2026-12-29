@@ -3,68 +3,72 @@ package elasticsearch
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
-	"github.com/elastic/go-elasticsearch/v8/typedapi/types"
-	. "github.com/go-yaaf/yaaf-common/entity"
 	"reflect"
 	"strings"
+
+	"github.com/elastic/go-elasticsearch/v9/typedapi/types"
+	"github.com/go-yaaf/yaaf-common/entity"
 )
 
+// elasticWrappedError preserves the human-readable reason string from an
+// Elasticsearch error while keeping the original error accessible via errors.As / errors.Is.
+type elasticWrappedError struct {
+	msg string
+	err error
+}
+
+func (e *elasticWrappedError) Error() string { return e.msg }
+func (e *elasticWrappedError) Unwrap() error { return e.err }
+
 // Create index template for specific entity
-func (dbs *ElasticStore) createEntityIndexTemplate(factory EntityFactory) (string, error) {
+func (dbs *ElasticStore) createEntityIndexTemplate(factory entity.EntityFactory) (string, error) {
+	if factory == nil {
+		return "", errors.New("entity factory is nil")
+	}
+	ent := factory()
+	if ent == nil {
+		return "", errors.New("entity factory returned nil")
+	}
 
-	properties := Json{}
-	entity := factory()
+	rType := reflect.TypeOf(ent)
+	for rType != nil && rType.Kind() == reflect.Ptr {
+		rType = rType.Elem()
+	}
+	if rType == nil || rType.Kind() != reflect.Struct {
+		return "", errors.New("entity must be a struct or pointer to struct")
+	}
 
-	eType := reflect.TypeOf(entity)
-	rType := eType.Elem()
-
+	properties := entity.Json{}
 	dbs.addStructMapping(rType, properties)
 
-	mappings := Json{}
-	mappings["properties"] = properties
-	template := Json{}
-	template["mappings"] = mappings
+	mappings := entity.Json{"properties": properties}
+	template := entity.Json{"mappings": mappings}
 
-	idxPattern := entity.TABLE()
-	if strings.Contains(idxPattern, "-") {
-		idx := strings.Index(idxPattern, "-")
-		idxPattern = fmt.Sprintf("%s-*", idxPattern[:idx])
+	idxPattern := ent.TABLE()
+	if idx := strings.Index(idxPattern, "-"); idx >= 0 {
+		idxPattern = idxPattern[:idx] + "-*"
 	}
-	indexTmpl := Json{}
-	indexTmpl["index_patterns"] = []string{idxPattern}
-	indexTmpl["template"] = template
+	indexTmpl := entity.Json{
+		"index_patterns": []string{idxPattern},
+		"template":       template,
+	}
 
 	// Convert template to string
 	data, err := json.Marshal(indexTmpl)
 	if err != nil {
 		return "", err
-	} else {
-		return string(data), nil
 	}
-}
-
-// Convert entity factory to Json doc
-func (dbs *ElasticStore) convertToJson(factory EntityFactory) (Json, error) {
-	entity := factory()
-	entMap := Json{}
-
-	data, err := json.Marshal(entity)
-	if err != nil {
-		return entMap, err
-	}
-
-	err = json.Unmarshal(data, &entMap)
-	if err != nil {
-		return entMap, err
-	}
-
-	err = json.Unmarshal(data, &entMap)
-	return entMap, err
+	return string(data), nil
 }
 
 // map struct fields
-func (dbs *ElasticStore) addStructMapping(fType reflect.Type, props Json) {
+func (dbs *ElasticStore) addStructMapping(fType reflect.Type, props entity.Json) {
+	for fType != nil && fType.Kind() == reflect.Ptr {
+		fType = fType.Elem()
+	}
+	if fType == nil || fType.Kind() != reflect.Struct {
+		return
+	}
 	numFields := fType.NumField()
 	for i := 0; i < numFields; i++ {
 		sf := fType.Field(i)
@@ -73,68 +77,49 @@ func (dbs *ElasticStore) addStructMapping(fType reflect.Type, props Json) {
 }
 
 // Add struct field mapping
-func (dbs *ElasticStore) addFieldMapping(sf reflect.StructField, props Json) {
-
-	// If this is embedded struct, map its fields
+func (dbs *ElasticStore) addFieldMapping(sf reflect.StructField, props entity.Json) {
+	// If this is an embedded struct (or pointer to struct), map its fields.
 	if sf.Anonymous {
 		dbs.addStructMapping(sf.Type, props)
 		return
 	}
+	if !sf.IsExported() || len(sf.Name) == 0 {
+		return
+	}
 
-	spec := Json{}
+	name := strings.ToLower(sf.Name[:1]) + sf.Name[1:]
+	spec := entity.Json{}
 
 	// Special case: Timestamp
 	if sf.Type.String() == "entity.Timestamp" {
-		name := fmt.Sprintf("%s%s", strings.ToLower(sf.Name[0:1]), sf.Name[1:])
 		spec["type"] = "date"
 		spec["format"] = "epoch_millis"
 		props[name] = spec
 		return
 	}
 
-	k := sf.Type.Kind()
-	switch k {
+	switch sf.Type.Kind() {
 	case reflect.String:
 		spec["type"] = "keyword"
-	case reflect.Int:
+	case reflect.Int, reflect.Int64, reflect.Uint, reflect.Uint64:
 		spec["type"] = "long"
-	case reflect.Int8:
+	case reflect.Int8, reflect.Uint8:
 		spec["type"] = "short"
-	case reflect.Int16:
+	case reflect.Int16, reflect.Int32, reflect.Uint16, reflect.Uint32:
 		spec["type"] = "integer"
-	case reflect.Int32:
-		spec["type"] = "integer"
-	case reflect.Int64:
-		spec["type"] = "long"
-	case reflect.Uint:
-		spec["type"] = "long"
-	case reflect.Uint8:
-		spec["type"] = "short"
-	case reflect.Uint16:
-		spec["type"] = "integer"
-	case reflect.Uint32:
-		spec["type"] = "integer"
-	case reflect.Uint64:
-		spec["type"] = "long"
-	case reflect.Float32:
-		spec["type"] = "double"
-	case reflect.Float64:
+	case reflect.Float32, reflect.Float64:
 		spec["type"] = "double"
 	case reflect.Bool:
 		spec["type"] = "boolean"
 	default:
 		return
 	}
-	if len(sf.Name) == 0 {
-		return
-	}
-	name := fmt.Sprintf("%s%s", strings.ToLower(sf.Name[0:1]), sf.Name[1:])
 	props[name] = spec
 }
 
-// ElasticError is wrapper for errors returned by elasticsearch to provide meaningful error
+// ElasticError wraps errors returned by Elasticsearch to provide a more meaningful message
+// while preserving the underlying error chain for errors.Is / errors.As.
 func ElasticError(err error) error {
-
 	if err == nil {
 		return nil
 	}
@@ -142,21 +127,15 @@ func ElasticError(err error) error {
 	var ee *types.ElasticsearchError
 	if errors.As(err, &ee) {
 		if len(ee.ErrorCause.RootCause) > 0 {
-			rootCause := ee.ErrorCause.RootCause[0]
-			if rootCause.Reason != nil {
-				return errors.New(*rootCause.Reason)
-			} else {
-				return ee
+			if rc := ee.ErrorCause.RootCause[0]; rc.Reason != nil {
+				return &elasticWrappedError{msg: *rc.Reason, err: err}
 			}
-		} else {
-			if ee.ErrorCause.Reason != nil {
-				return errors.New(*ee.ErrorCause.Reason)
-			} else {
-				return ee
-			}
+			return ee
 		}
-	} else {
-		return err
+		if ee.ErrorCause.Reason != nil {
+			return &elasticWrappedError{msg: *ee.ErrorCause.Reason, err: err}
+		}
+		return ee
 	}
-
+	return err
 }

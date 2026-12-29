@@ -1,59 +1,58 @@
 package elasticsearch
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/elastic/go-elasticsearch/v8/typedapi/types"
-	"github.com/elastic/go-elasticsearch/v8/typedapi/types/enums/expandwildcard"
-	"github.com/go-yaaf/yaaf-common/database"
-	"strings"
+	"io"
 	"time"
 
-	"github.com/elastic/go-elasticsearch/v8/typedapi/core/search"
-	. "github.com/go-yaaf/yaaf-common/entity"
+	"github.com/elastic/go-elasticsearch/v9/typedapi/core/search"
+	"github.com/elastic/go-elasticsearch/v9/typedapi/types"
+	"github.com/elastic/go-elasticsearch/v9/typedapi/types/enums/expandwildcard"
+	"github.com/go-yaaf/yaaf-common/database"
+	"github.com/go-yaaf/yaaf-common/entity"
 )
 
-// Parse the response
+const maxCountResponseBytes = 1 << 20 // 1 MiB cap for count response decoding
+
+// countResponse parses the Elasticsearch _count API response.
 type countResponse struct {
-	Count int `json:"count"`
+	Count int64 `json:"count"`
 }
 
 // region QueryBuilder Execution Methods -------------------------------------------------------------------------------
 
-// Count executes a query based on the criteria, order and pagination
-// Returns only the count of matching rows
-func (s *elasticDatastoreQuery) Count(keys ...string) (int64, error) {
-
+// Count executes a query based on the criteria and returns the count of matching documents.
+func (s *elasticDatastoreQuery) Count(ctx context.Context, keys ...string) (int64, error) {
+	ctx = normalizeContext(ctx)
 	query, err := s.buildQuery()
 	if err != nil {
 		return 0, err
 	}
 
 	pattern := indexPattern(s.factory, keys...)
-	fmt.Println(pattern)
-
-	queryStr := ""
-
 	req := &search.Request{Query: query}
 
-	if bytes, er := json.Marshal(req); er != nil {
+	queryBytes, er := json.Marshal(req)
+	if er != nil {
 		return 0, ElasticError(er)
-	} else {
-		queryStr = string(bytes)
 	}
 
 	res, err := s.dbs.esClient.Count(
-		s.dbs.esClient.Count.WithContext(context.Background()),
+		s.dbs.esClient.Count.WithContext(ctx),
 		s.dbs.esClient.Count.WithIndex(pattern),
 		s.dbs.esClient.Count.WithExpandWildcards("all"),
-		s.dbs.esClient.Count.WithBody(strings.NewReader(queryStr)),
+		s.dbs.esClient.Count.WithBody(bytes.NewReader(queryBytes)),
 	)
 	if err != nil {
 		return 0, ElasticError(err)
 	}
-
+	if res == nil {
+		return 0, nil
+	}
 	defer func() {
 		_ = res.Body.Close()
 	}()
@@ -63,17 +62,17 @@ func (s *elasticDatastoreQuery) Count(keys ...string) (int64, error) {
 	}
 
 	var cr countResponse
-	if err = json.NewDecoder(res.Body).Decode(&cr); err != nil {
-		return 0, ElasticError(fmt.Errorf("error parsing the response body: %s", err))
+	if err = json.NewDecoder(io.LimitReader(res.Body, maxCountResponseBytes)).Decode(&cr); err != nil {
+		return 0, ElasticError(fmt.Errorf("error parsing count response body: %w", err))
 	}
 
-	return int64(cr.Count), nil
+	return cr.Count, nil
 }
 
-// Aggregation Execute the query based on the criteria, order and pagination and return the provided aggregation function on the field
-// supported functions: count : agv, sum, min, max
-func (s *elasticDatastoreQuery) Aggregation(field string, function database.AggFunc, keys ...string) (float64, error) {
-
+// Aggregation executes an aggregation function on the field for matching documents.
+// Supported functions: count, avg, sum, min, max.
+func (s *elasticDatastoreQuery) Aggregation(ctx context.Context, field string, function database.AggFunc, keys ...string) (float64, error) {
+	ctx = normalizeContext(ctx)
 	query, err := s.buildQuery()
 	if err != nil {
 		return 0, err
@@ -119,42 +118,41 @@ func (s *elasticDatastoreQuery) Aggregation(field string, function database.AggF
 		Request(req)
 
 	// Log before executing the request
-	s.logLastQuery(searchObject)
-	res, err := searchObject.Do(context.Background())
+	s.logLastQuery(ctx, searchObject)
+	res, err := searchObject.Do(ctx)
 	if err != nil {
 		return 0, ElasticError(err)
 	}
-
-	if len(res.Aggregations) == 0 {
+	if res == nil || len(res.Aggregations) == 0 {
 		return 0, nil
 	}
-	if result, ok := res.Aggregations["aggs"]; !ok {
+	result, ok := res.Aggregations["aggs"]
+	if !ok {
 		return 0, fmt.Errorf("can't find aggregated value: aggs")
-	} else {
-		return s.getAggregatedValue(result)
 	}
+	return s.getAggregatedValue(result)
 }
 
-// GroupCount Execute the query based on the criteria, grouped by field and return count per group
-func (s *elasticDatastoreQuery) GroupCount(field string, keys ...string) (map[any]int64, int64, error) {
-	if out, total, err := s.GroupAggregation(field, "count", keys...); err != nil {
+// GroupCount executes the query grouped by field and returns the count per group.
+func (s *elasticDatastoreQuery) GroupCount(ctx context.Context, field string, keys ...string) (map[any]int64, int64, error) {
+	ctx = normalizeContext(ctx)
+	out, total, err := s.GroupAggregation(ctx, field, database.COUNT, keys...)
+	if err != nil {
 		return nil, 0, err
-	} else {
-		result := make(map[any]int64)
-		for v, c := range out {
-			result[v] = c.Key
-		}
-		return result, int64(total), nil
 	}
+	result := make(map[any]int64, len(out))
+	for v, c := range out {
+		result[v] = c.Key
+	}
+	return result, int64(total), nil
 }
 
-// GroupAggregation Execute the query based on the criteria, order and pagination and return the aggregated value per group
-// the data point is a calculation of the provided function on the selected field, each data point includes the number of documents and the calculated value
-// the total is the sum of all calculated values in all the buckets
-// supported functions: count : avg, sum, min, max
-func (s *elasticDatastoreQuery) GroupAggregation(field string, function database.AggFunc, keys ...string) (map[any]Tuple[int64, float64], float64, error) {
-
-	result := make(map[any]Tuple[int64, float64])
+// GroupAggregation executes the query grouped by field and returns the aggregated value per group.
+// Each data point includes the document count and the calculated value; total is the sum across buckets.
+// Supported functions: count, avg, sum, min, max.
+func (s *elasticDatastoreQuery) GroupAggregation(ctx context.Context, field string, function database.AggFunc, keys ...string) (map[any]entity.Tuple[int64, float64], float64, error) {
+	ctx = normalizeContext(ctx)
+	result := make(map[any]entity.Tuple[int64, float64])
 	total := float64(0)
 
 	query, err := s.buildQuery()
@@ -170,7 +168,6 @@ func (s *elasticDatastoreQuery) GroupAggregation(field string, function database
 	queryAggregations.Terms.Field = &field
 	queryAggregations.Terms.Size = &s.limit
 
-	// Add sub aggregation: sum
 	s.addSubAggregation(&queryAggregations, field, function)
 
 	req := &search.Request{Size: &size, Query: query, Aggregations: map[string]types.Aggregations{"aggs": queryAggregations}}
@@ -180,24 +177,22 @@ func (s *elasticDatastoreQuery) GroupAggregation(field string, function database
 		Request(req)
 
 	// Log before executing the request
-	s.logLastQuery(searchObject)
-	res, err := searchObject.Do(context.Background())
+	s.logLastQuery(ctx, searchObject)
+	res, err := searchObject.Do(ctx)
 	if err != nil {
 		return result, total, ElasticError(err)
 	}
-
-	if len(res.Aggregations) == 0 {
+	if res == nil || len(res.Aggregations) == 0 {
 		return result, 0, nil
 	}
 	return s.processGroupAggregateResults(res.Aggregations["aggs"])
 }
 
-// Histogram returns a time series data points based on the time field, supported intervals: Minute, Hour, Day, week, month
-// the data point is a calculation of the provided function on the selected field, each data point includes the number of documents and the calculated value
-// the total is the sum of all calculated values in all the buckets
-// supported functions: count : avg, sum, min, max
-func (s *elasticDatastoreQuery) Histogram(field string, function database.AggFunc, timeField string, interval time.Duration, keys ...string) (map[Timestamp]Tuple[int64, float64], float64, error) {
-	result := make(map[Timestamp]Tuple[int64, float64])
+// Histogram returns time series data points based on the time field.
+// Supported functions: count, avg, sum, min, max.
+func (s *elasticDatastoreQuery) Histogram(ctx context.Context, field string, function database.AggFunc, timeField string, interval time.Duration, keys ...string) (map[entity.Timestamp]entity.Tuple[int64, float64], float64, error) {
+	ctx = normalizeContext(ctx)
+	result := make(map[entity.Timestamp]entity.Tuple[int64, float64])
 	total := float64(0)
 
 	query, err := s.buildQuery()
@@ -213,13 +208,7 @@ func (s *elasticDatastoreQuery) Histogram(field string, function database.AggFun
 		return nil, 0, err
 	}
 
-	// Check for nested field
-	//if path, nested := s.isNestedField(database.Filter(field)); nested {
-	//	queryAggregations.Nested = types.NewNestedAggregation()
-	//	queryAggregations.Nested.Path = &path
-	//}
-
-	var rootAggregation *types.Aggregations = nil
+	var rootAggregation *types.Aggregations
 
 	// Check for nested timeField
 	if path, nested := s.isNestedField(database.Filter(timeField)); nested {
@@ -236,21 +225,24 @@ func (s *elasticDatastoreQuery) Histogram(field string, function database.AggFun
 
 	req := &search.Request{Size: &size, Query: query, Aggregations: map[string]types.Aggregations{"0": *rootAggregation}}
 	searchObject := s.dbs.tClient.Search().Index(pattern).ExpandWildcards(expandwildcard.All).Request(req)
-	s.logLastQuery(searchObject)
+	s.logLastQuery(ctx, searchObject)
 
-	res, err := searchObject.Do(context.Background())
+	res, err := searchObject.Do(ctx)
 	if err != nil {
 		return result, total, ElasticError(err)
+	}
+	if res == nil || len(res.Aggregations) == 0 {
+		return result, 0, nil
 	}
 
 	return s.processHistogramAggregateResults(res.Aggregations["0"])
 }
 
-// Histogram2D returns a two-dimensional time series data points based on the time field, supported intervals: Minute, Hour, Day, week, month
-// the data point is a calculation of the provided function on the selected field
-// supported functions: count : avg, sum, min, max
-func (s *elasticDatastoreQuery) Histogram2D(field string, function database.AggFunc, dim, timeField string, interval time.Duration, keys ...string) (map[Timestamp]map[any]Tuple[int64, float64], float64, error) {
-	result := make(map[Timestamp]map[any]Tuple[int64, float64])
+// Histogram2D returns two-dimensional time series data points based on the time field and dimension field.
+// Supported functions: count, avg, sum, min, max.
+func (s *elasticDatastoreQuery) Histogram2D(ctx context.Context, field string, function database.AggFunc, dim, timeField string, interval time.Duration, keys ...string) (map[entity.Timestamp]map[any]entity.Tuple[int64, float64], float64, error) {
+	ctx = normalizeContext(ctx)
+	result := make(map[entity.Timestamp]map[any]entity.Tuple[int64, float64])
 	total := float64(0)
 
 	query, err := s.buildQuery()
@@ -266,54 +258,39 @@ func (s *elasticDatastoreQuery) Histogram2D(field string, function database.AggF
 		return nil, 0, err
 	}
 
-	// Check for nested field
-	//if path, nested := s.isNestedField(database.Filter(field)); nested {
-	//	queryAggregations.Nested = types.NewNestedAggregation()
-	//	queryAggregations.Nested.Path = &path
-	//}
-
-	var rootAggregation *types.Aggregations = nil
+	var rootAggregation *types.Aggregations
 
 	// Check for nested timeField
 	if path, nested := s.isNestedField(database.Filter(timeField)); nested {
 		rootAggregation = types.NewAggregations()
 		rootAggregation.Nested = types.NewNestedAggregation()
 		rootAggregation.Nested.Path = &path
-		//s.addSubAggregation(queryAggregations, field, function)
 		s.addGroupAggregation(queryAggregations, field, function, dim)
 		rootAggregation.Aggregations = map[string]types.Aggregations{"nested": *queryAggregations}
 	} else {
-		//s.addSubAggregation(queryAggregations, field, function)
 		s.addGroupAggregation(queryAggregations, field, function, dim)
 		rootAggregation = queryAggregations
 	}
 
 	req := &search.Request{Size: &size, Query: query, Aggregations: map[string]types.Aggregations{"0": *rootAggregation}}
 	searchObject := s.dbs.tClient.Search().Index(pattern).ExpandWildcards(expandwildcard.All).Request(req)
-	s.logLastQuery(searchObject)
+	s.logLastQuery(ctx, searchObject)
 
-	res, err := searchObject.Do(context.Background())
+	res, err := searchObject.Do(ctx)
 	if err != nil {
 		return result, total, ElasticError(err)
 	}
-
-	// Add sub aggregation
-	//s.addGroupAggregation(queryAggregations, field, function, dim)
-	//
-	//req := &search.Request{Size: &size, Query: query, Aggregations: map[string]types.Aggregations{"0": *queryAggregations}}
-	//searchObject := s.dbs.tClient.Search().Index(pattern).ExpandWildcards(expandwildcard.All).Request(req)
-	//s.logLastQuery(searchObject)
-	//
-	//res, err := searchObject.Do(context.Background())
-	//if err != nil {
-	//	return result, total, ElasticError(err)
-	//}
+	if res == nil || len(res.Aggregations) == 0 {
+		return result, 0, nil
+	}
 
 	return s.processHistogram2DAggregateBucket(res.Aggregations["0"], string(function))
 }
 
-func (s *elasticDatastoreQuery) NestedHistogram2D(field string, function database.AggFunc, dim, timeField string, interval time.Duration, keys ...string) (map[Timestamp]map[any]Tuple[int64, float64], float64, error) {
-	result := make(map[Timestamp]map[any]Tuple[int64, float64])
+// NestedHistogram2D returns two-dimensional time series data points for a nested time field.
+func (s *elasticDatastoreQuery) NestedHistogram2D(ctx context.Context, field string, function database.AggFunc, dim, timeField string, interval time.Duration, keys ...string) (map[entity.Timestamp]map[any]entity.Tuple[int64, float64], float64, error) {
+	ctx = normalizeContext(ctx)
+	result := make(map[entity.Timestamp]map[any]entity.Tuple[int64, float64])
 	total := float64(0)
 
 	query, err := s.buildQuery()
@@ -340,15 +317,11 @@ func (s *elasticDatastoreQuery) NestedHistogram2D(field string, function databas
 			return nil, 0, fmt.Errorf("%v - unsupported interval", interval)
 		}
 		timeAgg.DateHistogram = &types.DateHistogramAggregation{Field: &timeField, FixedInterval: &fixedInterval}
-		//queryAggregations.DateHistogram = &types.DateHistogramAggregation{Field: &timeField, FixedInterval: &fixedInterval}
 	} else {
 		timeAgg.AutoDateHistogram = &types.AutoDateHistogramAggregation{Buckets: &s.limit, Field: &timeField}
-		//queryAggregations.AutoDateHistogram = &types.AutoDateHistogramAggregation{Buckets: &s.limit, Field: &timeField}
 	}
 
-	// Add sub aggregation
 	s.addGroupAggregation(&timeAgg, field, function, dim)
-
 	queryAggregations.Aggregations = map[string]types.Aggregations{"nested_agg": timeAgg}
 
 	req := &search.Request{Size: &size, Query: query, Aggregations: map[string]types.Aggregations{"0": queryAggregations}}
@@ -358,10 +331,13 @@ func (s *elasticDatastoreQuery) NestedHistogram2D(field string, function databas
 		Request(req)
 
 	// Log before executing the request
-	s.logLastQuery(searchObject)
-	res, err := searchObject.Do(context.Background())
+	s.logLastQuery(ctx, searchObject)
+	res, err := searchObject.Do(ctx)
 	if err != nil {
 		return result, total, ElasticError(err)
+	}
+	if res == nil || len(res.Aggregations) == 0 {
+		return result, 0, nil
 	}
 
 	return s.processHistogram2DAggregateBucket(res.Aggregations["0"], string(function))
@@ -369,7 +345,7 @@ func (s *elasticDatastoreQuery) NestedHistogram2D(field string, function databas
 
 // endregion
 
-// region Internal aggregation helper -methods -------------------------------------------------------------------------
+// region Internal aggregation helper methods --------------------------------------------------------------------------
 
 func (s *elasticDatastoreQuery) getIntervalAggregation(timeField string, interval time.Duration) (*types.Aggregations, error) {
 	queryAggregations := types.NewAggregations()
@@ -391,53 +367,61 @@ func (s *elasticDatastoreQuery) getIntervalAggregation(timeField string, interva
 	return queryAggregations, nil
 }
 
-// Convert time.Duration interval to Elasticsearch Duration:
+// Convert time.Duration interval to Elasticsearch duration string.
 func (s *elasticDatastoreQuery) getInterval(interval time.Duration) string {
-
-	if interval == 0 {
+	if interval <= 0 {
 		return ""
 	}
-
-	// duration from 0 to 60 minutes should be represented as minutes
+	if interval < time.Second {
+		if interval < time.Millisecond {
+			return ""
+		}
+		return fmt.Sprintf("%dms", interval/time.Millisecond)
+	}
 	if interval < time.Minute {
 		return fmt.Sprintf("%ds", interval/time.Second)
 	}
-
-	// duration from 0 to 60 minutes should be represented as minutes
 	if interval < time.Hour {
 		return fmt.Sprintf("%dm", interval/time.Minute)
 	}
-
-	// duration from 1 to 24 hours should be represented as hours
 	if interval < 24*time.Hour {
 		return fmt.Sprintf("%dh", interval/time.Hour)
 	}
-
-	// duration longer than 24 hours should be represented as days
 	return fmt.Sprintf("%dd", interval/(24*time.Hour))
 }
 
-// Extract aggregated float value from different aggregate types
+// Extract aggregated float value from different aggregate types.
 func (s *elasticDatastoreQuery) getAggregatedValue(aggregate types.Aggregate) (float64, error) {
 	switch v := aggregate.(type) {
 	case *types.CardinalityAggregate:
 		return float64(v.Value), nil
 	case *types.AvgAggregate:
-		return float64(v.Value), nil
+		if v.Value == nil {
+			return 0, nil
+		}
+		return float64(*v.Value), nil
 	case *types.MinAggregate:
-		return float64(v.Value), nil
+		if v.Value == nil {
+			return 0, nil
+		}
+		return float64(*v.Value), nil
 	case *types.MaxAggregate:
-		return float64(v.Value), nil
+		if v.Value == nil {
+			return 0, nil
+		}
+		return float64(*v.Value), nil
 	case *types.SumAggregate:
-		return float64(v.Value), nil
+		if v.Value == nil {
+			return 0, nil
+		}
+		return float64(*v.Value), nil
 	default:
-		return 0, fmt.Errorf("unsupported aggreation type: %v", v)
+		return 0, fmt.Errorf("unsupported aggregation type: %v", v)
 	}
 }
 
 // Add group by dimension
 func (s *elasticDatastoreQuery) addGroupAggregation(aggregations *types.Aggregations, field string, function database.AggFunc, dim string) {
-
 	fieldAgg := types.NewAggregations()
 	fieldAgg.Terms = types.NewTermsAggregation()
 	fieldAgg.Terms.Field = &dim
@@ -448,30 +432,23 @@ func (s *elasticDatastoreQuery) addGroupAggregation(aggregations *types.Aggregat
 
 // Add sub aggregation to an existing aggregation
 func (s *elasticDatastoreQuery) addSubAggregation(aggregations *types.Aggregations, field string, function database.AggFunc) {
-
-	// Add sub aggregation: sum
-	if function == database.SUM {
+	switch function {
+	case database.SUM:
 		subAgg := types.NewAggregations()
 		subAgg.Sum = types.NewSumAggregation()
 		subAgg.Sum.Field = &field
 		aggregations.Aggregations[AGG_SUM] = *subAgg
-	}
-	// Add sub aggregation: avg
-	if function == database.AVG {
+	case database.AVG:
 		subAgg := types.NewAggregations()
 		subAgg.Avg = types.NewAverageAggregation()
 		subAgg.Avg.Field = &field
 		aggregations.Aggregations[AGG_AVG] = *subAgg
-	}
-	// Add sub aggregation: min
-	if function == database.MIN {
+	case database.MIN:
 		subAgg := types.NewAggregations()
 		subAgg.Min = types.NewMinAggregation()
 		subAgg.Min.Field = &field
 		aggregations.Aggregations[AGG_MIN] = *subAgg
-	}
-	// Add sub aggregation: max
-	if function == database.MAX {
+	case database.MAX:
 		subAgg := types.NewAggregations()
 		subAgg.Max = types.NewMaxAggregation()
 		subAgg.Max.Field = &field
@@ -479,9 +456,9 @@ func (s *elasticDatastoreQuery) addSubAggregation(aggregations *types.Aggregatio
 	}
 }
 
-// Process aggregation results
-func (s *elasticDatastoreQuery) processHistogramAggregateResults(aggregate types.Aggregate) (map[Timestamp]Tuple[int64, float64], float64, error) {
-	result := make(map[Timestamp]Tuple[int64, float64])
+// Process histogram aggregation results
+func (s *elasticDatastoreQuery) processHistogramAggregateResults(aggregate types.Aggregate) (map[entity.Timestamp]entity.Tuple[int64, float64], float64, error) {
+	result := make(map[entity.Timestamp]entity.Tuple[int64, float64])
 	total := float64(0)
 
 	switch tr := aggregate.(type) {
@@ -489,7 +466,7 @@ func (s *elasticDatastoreQuery) processHistogramAggregateResults(aggregate types
 		if buckets, ok := tr.Buckets.([]types.DateHistogramBucket); ok {
 			for _, b := range buckets {
 				if tpl, err := s.processHistogramAggregateBucket(&b); err == nil {
-					result[Timestamp(b.Key)] = tpl
+					result[entity.Timestamp(b.Key)] = tpl
 					total += float64(tpl.Key)
 				}
 			}
@@ -498,13 +475,16 @@ func (s *elasticDatastoreQuery) processHistogramAggregateResults(aggregate types
 		if buckets, ok := tr.Buckets.([]types.DateHistogramBucket); ok {
 			for _, b := range buckets {
 				if tpl, err := s.processHistogramAggregateBucket(&b); err == nil {
-					result[Timestamp(b.Key)] = tpl
+					result[entity.Timestamp(b.Key)] = tpl
 					total += float64(tpl.Key)
 				}
 			}
 		}
 	case *types.NestedAggregate:
-		agg := tr.Aggregations["nested"]
+		agg, ok := tr.Aggregations["nested"]
+		if !ok {
+			return result, total, nil
+		}
 		return s.processHistogramAggregateResults(agg)
 	}
 
@@ -512,8 +492,8 @@ func (s *elasticDatastoreQuery) processHistogramAggregateResults(aggregate types
 }
 
 // Process group aggregation results
-func (s *elasticDatastoreQuery) processGroupAggregateResults(aggregate types.Aggregate) (map[any]Tuple[int64, float64], float64, error) {
-	result := make(map[any]Tuple[int64, float64])
+func (s *elasticDatastoreQuery) processGroupAggregateResults(aggregate types.Aggregate) (map[any]entity.Tuple[int64, float64], float64, error) {
+	result := make(map[any]entity.Tuple[int64, float64])
 	total := float64(0)
 
 	switch v := aggregate.(type) {
@@ -524,7 +504,7 @@ func (s *elasticDatastoreQuery) processGroupAggregateResults(aggregate types.Agg
 				if av, err := s.processGroupAggregateBucket(b.Aggregations); err == nil {
 					val = av
 				}
-				result[b.Key] = Tuple[int64, float64]{Key: b.DocCount, Value: val}
+				result[b.Key] = entity.Tuple[int64, float64]{Key: b.DocCount, Value: val}
 				total += val
 			}
 		}
@@ -536,7 +516,7 @@ func (s *elasticDatastoreQuery) processGroupAggregateResults(aggregate types.Agg
 				if av, err := s.processGroupAggregateBucket(b.Aggregations); err == nil {
 					val = av
 				}
-				result[b.Key] = Tuple[int64, float64]{Key: b.DocCount, Value: val}
+				result[b.Key] = entity.Tuple[int64, float64]{Key: b.DocCount, Value: val}
 				total += val
 			}
 		}
@@ -548,19 +528,19 @@ func (s *elasticDatastoreQuery) processGroupAggregateResults(aggregate types.Agg
 				if av, err := s.processGroupAggregateBucket(b.Aggregations); err == nil {
 					val = av
 				}
-				result[b.Key] = Tuple[int64, float64]{Key: b.DocCount, Value: val}
+				result[b.Key] = entity.Tuple[int64, float64]{Key: b.DocCount, Value: val}
 				total += val
 			}
 		}
 		return result, total, nil
 	default:
-		return result, total, fmt.Errorf("unsupported aggreation type: %v", v)
+		return result, total, fmt.Errorf("unsupported aggregation type: %v", v)
 	}
 }
 
 // Process histogram aggregation results bucket
-func (s *elasticDatastoreQuery) processHistogramAggregateBucket(bucket *types.DateHistogramBucket) (Tuple[int64, float64], error) {
-	result := Tuple[int64, float64]{Key: bucket.DocCount, Value: float64(bucket.DocCount)}
+func (s *elasticDatastoreQuery) processHistogramAggregateBucket(bucket *types.DateHistogramBucket) (entity.Tuple[int64, float64], error) {
+	result := entity.Tuple[int64, float64]{Key: bucket.DocCount, Value: float64(bucket.DocCount)}
 	for _, v := range bucket.Aggregations {
 		if val, err := s.getAggregatedValue(v); err == nil {
 			result.Value = val
@@ -571,35 +551,51 @@ func (s *elasticDatastoreQuery) processHistogramAggregateBucket(bucket *types.Da
 
 // Process group aggregation results bucket
 func (s *elasticDatastoreQuery) processGroupAggregateBucket(aggregates map[string]types.Aggregate) (float64, error) {
-
 	for _, aggType := range aggregates {
 		return s.getAggregatedValue(aggType)
 	}
-
 	return 0, errors.New("aggregate type not supported")
 }
 
-// func (s *elasticDatastoreQuery) Histogram2D(field, function, dim, timeField string, interval time.Duration, keys ...string) (map[Timestamp]map[any]Tuple[int64, float64], float64, error) {
-// Process histogram aggregation results bucket
-func (s *elasticDatastoreQuery) processHistogram2DAggregateBucket(aggregate types.Aggregate, aggregationName string) (map[Timestamp]map[any]Tuple[int64, float64], float64, error) {
-
-	result := make(map[Timestamp]map[any]Tuple[int64, float64])
+// Process 2D histogram aggregation results
+func (s *elasticDatastoreQuery) processHistogram2DAggregateBucket(aggregate types.Aggregate, aggregationName string) (map[entity.Timestamp]map[any]entity.Tuple[int64, float64], float64, error) {
+	result := make(map[entity.Timestamp]map[any]entity.Tuple[int64, float64])
 	docCount := float64(0)
 
-	var dha *types.DateHistogramAggregate = nil
-
-	// Check for nested aggregation
-	if agg, ok := aggregate.(*types.NestedAggregate); ok {
-		dha = agg.Aggregations["nested"].(*types.DateHistogramAggregate)
+	if aggregate == nil {
 		return result, docCount, nil
-	} else {
-		dha = aggregate.(*types.DateHistogramAggregate)
 	}
 
-	dhb := dha.Buckets.([]types.DateHistogramBucket)
+	var dhb []types.DateHistogramBucket
+	switch agg := aggregate.(type) {
+	case *types.NestedAggregate:
+		sub, ok := agg.Aggregations["nested"]
+		if !ok {
+			sub, ok = agg.Aggregations["nested_agg"]
+		}
+		if !ok {
+			return result, docCount, nil
+		}
+		return s.processHistogram2DAggregateBucket(sub, aggregationName)
+	case *types.DateHistogramAggregate:
+		buckets, ok := agg.Buckets.([]types.DateHistogramBucket)
+		if !ok {
+			return result, docCount, nil
+		}
+		dhb = buckets
+	case *types.AutoDateHistogramAggregate:
+		buckets, ok := agg.Buckets.([]types.DateHistogramBucket)
+		if !ok {
+			return result, docCount, nil
+		}
+		dhb = buckets
+	default:
+		return result, docCount, fmt.Errorf("unsupported aggregation type: %T", aggregate)
+	}
+
 	for _, b := range dhb {
 		if dp, cnt, err := s.processGroupAggregateResults(b.Aggregations[aggregationName]); err == nil {
-			result[Timestamp(b.Key)] = dp
+			result[entity.Timestamp(b.Key)] = dp
 			docCount += cnt
 		}
 	}

@@ -1,46 +1,62 @@
 package elasticsearch
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/elastic/go-elasticsearch/v8/typedapi/types/enums/sortorder"
-	"github.com/go-yaaf/yaaf-common/entity"
 	"strconv"
 	"strings"
 
-	"github.com/elastic/go-elasticsearch/v8/typedapi/types"
-
-	. "github.com/go-yaaf/yaaf-common/database"
+	"github.com/elastic/go-elasticsearch/v9/typedapi/types"
+	"github.com/elastic/go-elasticsearch/v9/typedapi/types/enums/sortorder"
+	"github.com/go-yaaf/yaaf-common/database"
+	"github.com/go-yaaf/yaaf-common/entity"
 )
 
 // region Query builders -----------------------------------------------------------------------------------------------
 
-// Build the typedAPI sort phrase which is expected to be comma separated pairs of: <field>:<direction>
-func (s *elasticDatastoreQuery) buildSort() (result []types.SortCombinations) {
-
-	for _, o := range s.ascOrders {
-		so := types.SortOptions{SortOptions: make(map[string]types.FieldSort)}
-		so.SortOptions[o.(string)] = types.FieldSort{Order: &sortorder.Asc}
+// Build the typedAPI sort combinations slice.
+func (s *elasticDatastoreQuery) buildSort() []types.SortCombinations {
+	total := len(s.ascOrders) + len(s.descOrders)
+	if total == 0 {
+		return nil
+	}
+	result := make([]types.SortCombinations, 0, total)
+	for _, field := range s.ascOrders {
+		so := types.SortOptions{
+			SortOptions: map[string]types.FieldSort{
+				field: {Order: &sortorder.Asc},
+			},
+		}
 		result = append(result, so)
 	}
-	for _, o := range s.descOrders {
-		so := types.SortOptions{SortOptions: make(map[string]types.FieldSort)}
-		so.SortOptions[o.(string)] = types.FieldSort{Order: &sortorder.Desc}
+	for _, field := range s.descOrders {
+		so := types.SortOptions{
+			SortOptions: map[string]types.FieldSort{
+				field: {Order: &sortorder.Desc},
+			},
+		}
 		result = append(result, so)
 	}
 	return result
 }
 
-// Build the typedAPI query object
+// Build the typedAPI query object.
 func (s *elasticDatastoreQuery) buildQuery() (*types.Query, error) {
-
-	// If there is a single filter, no need for bool query
-	if qf, _ := s.getSingleFilter(); qf != nil && len(s.rangeField) == 0 {
-		query, inc := queryTerms[qf.GetOperator()](qf)
-		if inc {
-			return query, nil
-		} else {
-			return &types.Query{Bool: &types.BoolQuery{MustNot: []types.Query{*query}}}, nil
+	// If there is a single non-nested filter and no range filter, no need for bool wrapper when positive.
+	if qf := s.getSingleFilter(); qf != nil && len(s.rangeField) == 0 {
+		if _, nested := s.isNestedField(qf); !nested {
+			fn, ok := queryTerms[qf.GetOperator()]
+			if !ok {
+				return nil, fmt.Errorf("unsupported query operator: %s", qf.GetOperator())
+			}
+			query, inc := fn(qf)
+			if query != nil {
+				if inc {
+					return query, nil
+				}
+				return &types.Query{Bool: &types.BoolQuery{MustNot: []types.Query{*query}}}, nil
+			}
 		}
 	}
 
@@ -58,33 +74,41 @@ func (s *elasticDatastoreQuery) buildQuery() (*types.Query, error) {
 	// Initialize match all (AND) conditions
 	for _, list := range s.allFilters {
 		for _, qf := range list {
-			f, inc := s.processOperator(qf, groups)
-			if f != nil {
-				if inc {
-					andQueries = append(andQueries, *f)
-				} else {
-					notQueries = append(notQueries, *f)
-				}
+			f, inc, added, err := s.processOperator(qf, groups)
+			if err != nil {
+				return nil, err
+			}
+			if f == nil || !added {
+				continue
+			}
+			if inc {
+				andQueries = append(andQueries, *f)
+			} else {
+				notQueries = append(notQueries, *f)
 			}
 		}
 	}
 
-	// Initialize match any (OR) conditions
+	// Initialize match any (OR) conditions — pass nil groups so each OR clause stays independent
 	for _, list := range s.anyFilters {
 		for _, qf := range list {
-			f, inc := s.processOperator(qf, groups)
-			if f != nil {
-				if inc {
-					orQueries = append(orQueries, *f)
-				} else {
-					notQueries = append(notQueries, *f)
-				}
+			f, inc, _, err := s.processOperator(qf, nil)
+			if err != nil {
+				return nil, err
+			}
+			if f == nil {
+				continue
+			}
+			if inc {
+				orQueries = append(orQueries, *f)
+			} else {
+				notQueries = append(notQueries, *f)
 			}
 		}
 	}
 
-	// Add all and queries to filter
-	rootFilters := make([]types.Query, 0)
+	// Add all AND queries to filter
+	rootFilters := make([]types.Query, 0, len(andQueries)+2)
 	rootFilters = append(rootFilters, andQueries...)
 
 	if len(orQueries) > 0 {
@@ -94,83 +118,104 @@ func (s *elasticDatastoreQuery) buildQuery() (*types.Query, error) {
 
 	// If range is defined, add it to the filters
 	if len(s.rangeField) > 0 {
-		if rf, err := s.getRangeFilter(); err != nil {
+		rf, err := s.getRangeFilter()
+		if err != nil {
 			return nil, ElasticError(err)
-		} else {
-			rootFilters = append(rootFilters, rf)
 		}
+		rootFilters = append(rootFilters, rf)
 	}
 
 	rootQuery.Filter = rootFilters
 	rootQuery.MustNot = notQueries
-	result := &types.Query{
-		Bool: rootQuery,
-	}
-	return result, nil
+	return &types.Query{Bool: rootQuery}, nil
 }
 
-// Get filter only if there is one single filter
-func (s *elasticDatastoreQuery) getSingleFilter() (QueryFilter, error) {
-	list := make([]QueryFilter, 0)
+// getSingleFilter returns the filter only if there is exactly one filter in the query.
+func (s *elasticDatastoreQuery) getSingleFilter() database.QueryFilter {
+	var single database.QueryFilter
+	count := 0
 	for _, filters := range s.allFilters {
 		for _, qf := range filters {
-			list = append(list, qf)
+			single = qf
+			count++
+			if count > 1 {
+				return nil
+			}
 		}
 	}
 	for _, filters := range s.anyFilters {
 		for _, qf := range filters {
-			list = append(list, qf)
+			single = qf
+			count++
+			if count > 1 {
+				return nil
+			}
 		}
 	}
-	if len(list) == 1 {
-		return list[0], nil
-	} else {
-		return nil, errors.New("more than one filter found")
+	if count == 1 {
+		return single
 	}
+	return nil
 }
 
-// Process query operator, check for nested queries
-func (s *elasticDatastoreQuery) processOperator(qf QueryFilter, groups map[string]*types.Query) (*types.Query, bool) {
+// processOperator builds a query clause for qf, wrapping dot-separated fields in a NestedQuery.
+// For AND groups sharing a nested path, it appends to the existing group and returns added=false
+// so the caller does not emit a duplicate nested query clause.
+func (s *elasticDatastoreQuery) processOperator(qf database.QueryFilter, groups map[string]*types.Query) (*types.Query, bool, bool, error) {
+	fn, ok := queryTerms[qf.GetOperator()]
+	if !ok {
+		return nil, false, false, fmt.Errorf("unsupported query operator: %s", qf.GetOperator())
+	}
+
+	f, inc := fn(qf)
+	if f == nil {
+		return nil, false, false, nil
+	}
 
 	path, nested := s.isNestedField(qf)
 	if !nested {
-		return queryTerms[qf.GetOperator()](qf)
+		return f, inc, true, nil
 	}
 
-	f, inc := queryTerms[qf.GetOperator()](qf)
-	if f == nil {
-		return nil, false
-	}
-
-	// In case of nested query, get or create
-	q, ok := groups[path]
-	if !ok {
-		q = types.NewQuery()
-		q.Nested = types.NewNestedQuery()
-		q.Nested.Path = path
-		q.Nested.Query = &types.Query{
-			Bool: &types.BoolQuery{
-				Must: make([]types.Query, 0),
-			},
+	addToNested := func(q *types.Query) {
+		if inc {
+			q.Nested.Query.Bool.Must = append(q.Nested.Query.Bool.Must, *f)
+		} else {
+			q.Nested.Query.Bool.MustNot = append(q.Nested.Query.Bool.MustNot, *f)
 		}
-		q.Nested.Query.Bool.Must = append(q.Nested.Query.Bool.Must, *f)
-		groups[path] = q
-	} else {
-		q.Nested.Query.Bool.Must = append(q.Nested.Query.Bool.Must, *f)
 	}
 
-	return q, inc
+	if groups != nil {
+		if q, exists := groups[path]; exists {
+			addToNested(q)
+			return q, true, false, nil
+		}
+	}
+
+	q := types.NewQuery()
+	q.Nested = types.NewNestedQuery()
+	q.Nested.Path = path
+	q.Nested.Query = types.Query{
+		Bool: &types.BoolQuery{
+			Must:    make([]types.Query, 0, 1),
+			MustNot: make([]types.Query, 0),
+		},
+	}
+	addToNested(q)
+	if groups != nil {
+		groups[path] = q
+	}
+	return q, true, true, nil
 }
 
-// If the field is canonical (dot separated), we treat it as a field in a nested document hence, we should build a nested query
-func (s *elasticDatastoreQuery) isNestedField(qf QueryFilter) (path string, result bool) {
+// isNestedField reports whether the field uses dot notation (e.g., "group.field").
+func (s *elasticDatastoreQuery) isNestedField(qf database.QueryFilter) (path string, result bool) {
 	field := qf.GetField()
 	dotIndex := strings.Index(field, ".")
-	if dotIndex < 0 {
+	if dotIndex <= 0 {
 		return "", false
-	} else {
-		return field[0:dotIndex], true
 	}
+	return field[:dotIndex], true
 }
 
 // endregion
@@ -178,222 +223,261 @@ func (s *elasticDatastoreQuery) isNestedField(qf QueryFilter) (path string, resu
 // region Calculate range filter DSL -----------------------------------------------------------------------------------
 
 func (s *elasticDatastoreQuery) getRangeFilter() (types.Query, error) {
-
-	rangeQuery := make(map[string]types.RangeQuery)
+	rangeQuery := make(map[string]types.RangeQuery, 1)
 	drq := types.NewDateRangeQuery()
 
 	format := "epoch_millis"
-	drq.From = fmt.Sprintf("%d", s.rangeFrom)
-	drq.To = fmt.Sprintf("%d", s.rangeTo)
+	fromStr := strconv.FormatInt(int64(s.rangeFrom), 10)
+	toStr := strconv.FormatInt(int64(s.rangeTo), 10)
+	drq.Gte = &fromStr
+	drq.Lte = &toStr
 	drq.Format = &format
 
 	rangeQuery[s.rangeField] = drq
-	if path, nested := s.isNestedField(F(s.rangeField)); nested {
+	if path, nested := s.isNestedField(database.F(s.rangeField)); nested {
 		nestedQuery := types.NewNestedQuery()
 		nestedQuery.Path = path
-		nestedQuery.Query = &types.Query{Range: rangeQuery}
+		nestedQuery.Query = types.Query{Range: rangeQuery}
 		return types.Query{Nested: nestedQuery}, nil
-	} else {
-
-		return types.Query{Range: rangeQuery}, nil
 	}
+	return types.Query{Range: rangeQuery}, nil
 }
 
 // endregion
 
 // region Map of query term builders -----------------------------------------------------------------------------------
 
-var queryTerms = map[QueryOperator]func(qf QueryFilter) (*types.Query, bool){
-	Eq: func(qf QueryFilter) (*types.Query, bool) {
-		if values := qf.GetValues(); len(values) == 0 {
+var queryTerms = map[database.QueryOperator]func(qf database.QueryFilter) (*types.Query, bool){
+	database.Eq: func(qf database.QueryFilter) (*types.Query, bool) {
+		values := qf.GetValues()
+		if len(values) == 0 {
 			return nil, true
-		} else {
-			term := make(map[string]types.TermQuery)
-			term[qf.GetField()] = types.TermQuery{Value: qf.GetValues()[0]}
-			return &types.Query{Term: term}, true
 		}
+		term := map[string]types.TermQuery{
+			qf.GetField(): {Value: values[0]},
+		}
+		return &types.Query{Term: term}, true
 	},
-	Neq: func(qf QueryFilter) (*types.Query, bool) {
-		if values := qf.GetValues(); len(values) == 0 {
+	database.Neq: func(qf database.QueryFilter) (*types.Query, bool) {
+		values := qf.GetValues()
+		if len(values) == 0 {
 			return nil, true
-		} else {
-			term := make(map[string]types.TermQuery)
-			term[qf.GetField()] = types.TermQuery{Value: qf.GetValues()[0]}
-			return &types.Query{Term: term}, false
 		}
+		term := map[string]types.TermQuery{
+			qf.GetField(): {Value: values[0]},
+		}
+		return &types.Query{Term: term}, false
 	},
-	Like: func(qf QueryFilter) (*types.Query, bool) {
-		if values := qf.GetValues(); len(values) == 0 {
+	database.Like: func(qf database.QueryFilter) (*types.Query, bool) {
+		if len(qf.GetValues()) == 0 {
 			return nil, true
-		} else {
-			term := make(map[string]types.WildcardQuery)
-			val := qf.GetStringValue(0)
-			if strings.Contains(val, "*") {
-				val = fmt.Sprintf("%s*", val)
-			}
-			term[qf.GetField()] = types.WildcardQuery{Value: &val}
-			return &types.Query{Wildcard: term}, true
 		}
+		val := qf.GetStringValue(0)
+		if !strings.Contains(val, "*") {
+			val += "*"
+		}
+		term := map[string]types.WildcardQuery{
+			qf.GetField(): {Value: &val},
+		}
+		return &types.Query{Wildcard: term}, true
 	},
-	NotLike: func(qf QueryFilter) (*types.Query, bool) {
-		if values := qf.GetValues(); len(values) == 0 {
+	database.NotLike: func(qf database.QueryFilter) (*types.Query, bool) {
+		if len(qf.GetValues()) == 0 {
 			return nil, true
-		} else {
-			term := make(map[string]types.WildcardQuery)
-			val := qf.GetStringValue(0)
-			if strings.Contains(val, "*") {
-				val = fmt.Sprintf("%s*", val)
-			}
-			term[qf.GetField()] = types.WildcardQuery{Value: &val}
-			return &types.Query{Wildcard: term}, false
 		}
+		val := qf.GetStringValue(0)
+		if !strings.Contains(val, "*") {
+			val += "*"
+		}
+		term := map[string]types.WildcardQuery{
+			qf.GetField(): {Value: &val},
+		}
+		return &types.Query{Wildcard: term}, false
 	},
-	Gt: func(qf QueryFilter) (*types.Query, bool) {
-		if values := qf.GetValues(); len(values) == 0 {
+	database.Gt: func(qf database.QueryFilter) (*types.Query, bool) {
+		values := qf.GetValues()
+		if len(values) == 0 {
 			return nil, true
-		} else {
-			rqm := make(map[string]types.RangeQuery)
-			if val, err := anyToFloat64(qf.GetValues()[0]); err != nil {
-				return nil, true
-			} else {
-				rqm[qf.GetField()] = types.NumberRangeQuery{Gt: &val}
-				return &types.Query{Range: rqm}, true
-			}
 		}
-	},
-	Gte: func(qf QueryFilter) (*types.Query, bool) {
-		if values := qf.GetValues(); len(values) == 0 {
+		val, err := anyToFloat64(values[0])
+		if err != nil {
 			return nil, true
-		} else {
-			rqm := make(map[string]types.RangeQuery)
-			if val, err := anyToFloat64(qf.GetValues()[0]); err != nil {
-				return nil, true
-			} else {
-				rqm[qf.GetField()] = types.NumberRangeQuery{Gte: &val}
-				return &types.Query{Range: rqm}, true
-			}
 		}
+		rqm := map[string]types.RangeQuery{
+			qf.GetField(): types.NumberRangeQuery{Gt: &val},
+		}
+		return &types.Query{Range: rqm}, true
 	},
-	Lt: func(qf QueryFilter) (*types.Query, bool) {
-		if values := qf.GetValues(); len(values) == 0 {
+	database.Gte: func(qf database.QueryFilter) (*types.Query, bool) {
+		values := qf.GetValues()
+		if len(values) == 0 {
 			return nil, true
-		} else {
-			rqm := make(map[string]types.RangeQuery)
-			if val, err := anyToFloat64(qf.GetValues()[0]); err != nil {
-				return nil, true
-			} else {
-				rqm[qf.GetField()] = types.NumberRangeQuery{Lt: &val}
-				return &types.Query{Range: rqm}, true
-			}
 		}
-	},
-	Lte: func(qf QueryFilter) (*types.Query, bool) {
-		if values := qf.GetValues(); len(values) == 0 {
+		val, err := anyToFloat64(values[0])
+		if err != nil {
 			return nil, true
-		} else {
-			rqm := make(map[string]types.RangeQuery)
-			if val, err := anyToFloat64(qf.GetValues()[0]); err != nil {
-				return nil, true
-			} else {
-				rqm[qf.GetField()] = types.NumberRangeQuery{Lte: &val}
-				return &types.Query{Range: rqm}, true
-			}
 		}
+		rqm := map[string]types.RangeQuery{
+			qf.GetField(): types.NumberRangeQuery{Gte: &val},
+		}
+		return &types.Query{Range: rqm}, true
 	},
-	In:          include,
-	NotIn:       notInclude,
-	Between:     between,
-	Contains:    contains,
-	NotContains: notContains,
+	database.Lt: func(qf database.QueryFilter) (*types.Query, bool) {
+		values := qf.GetValues()
+		if len(values) == 0 {
+			return nil, true
+		}
+		val, err := anyToFloat64(values[0])
+		if err != nil {
+			return nil, true
+		}
+		rqm := map[string]types.RangeQuery{
+			qf.GetField(): types.NumberRangeQuery{Lt: &val},
+		}
+		return &types.Query{Range: rqm}, true
+	},
+	database.Lte: func(qf database.QueryFilter) (*types.Query, bool) {
+		values := qf.GetValues()
+		if len(values) == 0 {
+			return nil, true
+		}
+		val, err := anyToFloat64(values[0])
+		if err != nil {
+			return nil, true
+		}
+		rqm := map[string]types.RangeQuery{
+			qf.GetField(): types.NumberRangeQuery{Lte: &val},
+		}
+		return &types.Query{Range: rqm}, true
+	},
+	database.In:          include,
+	database.NotIn:       notInclude,
+	database.Between:     between,
+	database.Contains:    contains,
+	database.NotContains: notContains,
+	database.Empty: func(qf database.QueryFilter) (*types.Query, bool) {
+		return &types.Query{Exists: &types.ExistsQuery{Field: qf.GetField()}}, false
+	},
+	database.True: func(qf database.QueryFilter) (*types.Query, bool) {
+		term := map[string]types.TermQuery{
+			qf.GetField(): {Value: true},
+		}
+		return &types.Query{Term: term}, true
+	},
+	database.False: func(qf database.QueryFilter) (*types.Query, bool) {
+		term := map[string]types.TermQuery{
+			qf.GetField(): {Value: false},
+		}
+		return &types.Query{Term: term}, true
+	},
 }
 
-// Convert value to float64
+// Convert numeric/string value to types.Float64.
 func anyToFloat64(v any) (types.Float64, error) {
-	if r, ok := v.(float64); ok {
+	switch r := v.(type) {
+	case float64:
 		return types.Float64(r), nil
-	}
-	if r, ok := v.(float32); ok {
+	case float32:
 		return types.Float64(r), nil
-	}
-	if r, ok := v.(int); ok {
+	case int:
 		return types.Float64(r), nil
-	}
-	if r, ok := v.(entity.Timestamp); ok {
+	case int64:
 		return types.Float64(r), nil
-	}
-	if r, ok := v.(string); ok {
+	case int32:
+		return types.Float64(r), nil
+	case int16:
+		return types.Float64(r), nil
+	case int8:
+		return types.Float64(r), nil
+	case uint:
+		return types.Float64(r), nil
+	case uint64:
+		return types.Float64(r), nil
+	case uint32:
+		return types.Float64(r), nil
+	case uint16:
+		return types.Float64(r), nil
+	case uint8:
+		return types.Float64(r), nil
+	case entity.Timestamp:
+		return types.Float64(r), nil
+	case json.Number:
+		res, err := r.Float64()
+		return types.Float64(res), err
+	case string:
 		res, err := strconv.ParseFloat(r, 64)
 		return types.Float64(res), err
+	default:
+		return types.Float64(0), errors.New("not converted")
 	}
-	return types.Float64(0), errors.New("not converted")
 }
 
 // Build include query
-func include(qf QueryFilter) (*types.Query, bool) {
-	tqm := make(map[string]types.TermsQueryField)
-	tqm[qf.GetField()] = qf.GetValues()
+func include(qf database.QueryFilter) (*types.Query, bool) {
+	tqm := map[string]types.TermsQueryField{
+		qf.GetField(): qf.GetValues(),
+	}
 	return &types.Query{Terms: &types.TermsQuery{TermsQuery: tqm}}, true
 }
 
 // Build not include query
-func notInclude(qf QueryFilter) (*types.Query, bool) {
-	tqm := make(map[string]types.TermsQueryField)
-	tqm[qf.GetField()] = qf.GetValues()
+func notInclude(qf database.QueryFilter) (*types.Query, bool) {
+	tqm := map[string]types.TermsQueryField{
+		qf.GetField(): qf.GetValues(),
+	}
 	return &types.Query{Terms: &types.TermsQuery{TermsQuery: tqm}}, false
 }
 
 // Build between query
-func between(qf QueryFilter) (*types.Query, bool) {
+func between(qf database.QueryFilter) (*types.Query, bool) {
 	values := qf.GetValues()
 	if len(values) == 0 {
 		return nil, true
 	}
 
-	rqm := make(map[string]types.RangeQuery)
 	nrq := types.NumberRangeQuery{}
 
-	if val1, err := anyToFloat64(values[0]); err != nil {
+	val1, err := anyToFloat64(values[0])
+	if err != nil {
 		return nil, true
-	} else {
-		nrq.Gte = &val1
 	}
+	nrq.Gte = &val1
+
 	if len(values) > 1 {
-		if val2, err := anyToFloat64(values[1]); err != nil {
+		val2, err := anyToFloat64(values[1])
+		if err != nil {
 			return nil, true
-		} else {
-			nrq.Lte = &val2
 		}
+		nrq.Lte = &val2
 	}
 
-	rqm[qf.GetField()] = nrq
+	rqm := map[string]types.RangeQuery{
+		qf.GetField(): nrq,
+	}
 	return &types.Query{Range: rqm}, true
 }
 
 // Build contains query
-func contains(qf QueryFilter) (*types.Query, bool) {
-	values := qf.GetValues()
-	if len(values) == 0 {
+func contains(qf database.QueryFilter) (*types.Query, bool) {
+	if len(qf.GetValues()) == 0 {
 		return nil, true
 	}
 
-	tsm := make(map[string]types.TermsSetQuery)
-	tsq := types.TermsSetQuery{Terms: []string{qf.GetStringValue(0)}}
-	tsm[qf.GetField()] = tsq
-
+	tsm := map[string]types.TermsSetQuery{
+		qf.GetField(): {Terms: []types.FieldValue{qf.GetStringValue(0)}},
+	}
 	return &types.Query{TermsSet: tsm}, true
 }
 
 // Build not contains query
-func notContains(qf QueryFilter) (*types.Query, bool) {
-	values := qf.GetValues()
-	if len(values) == 0 {
+func notContains(qf database.QueryFilter) (*types.Query, bool) {
+	if len(qf.GetValues()) == 0 {
 		return nil, true
 	}
 
-	tsm := make(map[string]types.TermsSetQuery)
-	tsq := types.TermsSetQuery{Terms: []string{qf.GetStringValue(0)}}
-	tsm[qf.GetField()] = tsq
-
+	tsm := map[string]types.TermsSetQuery{
+		qf.GetField(): {Terms: []types.FieldValue{qf.GetStringValue(0)}},
+	}
 	return &types.Query{TermsSet: tsm}, false
 }
 

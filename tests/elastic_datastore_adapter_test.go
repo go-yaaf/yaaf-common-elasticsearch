@@ -2,6 +2,7 @@
 package test
 
 import (
+	"context"
 	"github.com/go-yaaf/yaaf-common/logger"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
@@ -32,7 +33,7 @@ func (s *DatastoreAdapterTestSuite) SetupSuite() {
 	require.NoError(s.T(), err)
 	s.sut = datastore
 
-	err = s.sut.Ping(5, 2)
+	err = s.sut.Ping(context.Background(), 5, 2)
 	require.NoError(s.T(), err)
 }
 
@@ -56,23 +57,24 @@ func (s *DatastoreAdapterTestSuite) TestInsertDocuments() {
 }
 
 func (s *DatastoreAdapterTestSuite) insertDocuments() {
-	total, err := s.sut.BulkInsert(list_of_heroes)
+	total, err := s.sut.BulkInsert(context.Background(), list_of_heroes)
 	require.NoError(s.T(), err)
 	logger.Info("%d documents added", total)
 }
 
 func (s *DatastoreAdapterTestSuite) countDocuments() {
-	total, err := s.sut.Query(NewHero).Count()
+	total, err := s.sut.Query(NewHero).Count(context.Background())
 	require.NoError(s.T(), err)
 	logger.Info("%d documents count", total)
 }
 
 func (s *DatastoreAdapterTestSuite) countWBDocuments() {
+	ctx := context.Background()
 	total, err := s.sut.Query(NewHero).
 		MatchAny(
 			F("color").Eq("white"),
 		).
-		Count()
+		Count(ctx)
 	require.NoError(s.T(), err)
 	logger.Info("%d white documents count", total)
 
@@ -80,7 +82,7 @@ func (s *DatastoreAdapterTestSuite) countWBDocuments() {
 		MatchAny(
 			F("color").Eq("red"),
 		).
-		Count()
+		Count(ctx)
 	require.NoError(s.T(), err)
 	logger.Info("%d red documents count", total)
 
@@ -88,63 +90,65 @@ func (s *DatastoreAdapterTestSuite) countWBDocuments() {
 		MatchAny(
 			F("color").Eq("red"),
 			F("color").Eq("white")).
-		Count()
+		Count(ctx)
 	require.NoError(s.T(), err)
 	logger.Info("%d red & white documents count", total)
 }
 
 func (s *DatastoreAdapterTestSuite) existsDocument(docId string) {
-	ok, err := s.sut.Exists(NewHero, docId)
+	ok, err := s.sut.Exists(context.Background(), NewHero, docId)
 	require.NoError(s.T(), err)
 	logger.Info("document exists?: %v", ok)
 }
 
 func (s *DatastoreAdapterTestSuite) getDocument(docId string) {
-	hero, err := s.sut.Get(NewHero, docId)
+	hero, err := s.sut.Get(context.Background(), NewHero, docId)
 	require.NoError(s.T(), err)
 	logger.Info("[%s] document: %s", hero.ID(), hero.NAME())
 }
 
 func (s *DatastoreAdapterTestSuite) listDocument(ids []string) {
-	heroes, err := s.sut.List(NewHero, ids)
+	heroes, err := s.sut.List(context.Background(), NewHero, ids)
 	require.NoError(s.T(), err)
 	logger.Info("[%d] documents found", len(heroes))
 }
 
 func (s *DatastoreAdapterTestSuite) crudDocument() {
+	ctx := context.Background()
 
 	hero := NewHero1("1000", 1000, "Alpha Bravo", "beta", "black")
 	hero.(*Hero).Key = "marvell"
-	added, err := s.sut.Upsert(hero)
+	added, err := s.sut.Upsert(ctx, hero)
 	require.NoError(s.T(), err)
 	logger.Info("[%s] document: %s", added.ID(), added.NAME())
 
-	exists, err := s.sut.Exists(NewHero, "1000")
+	exists, err := s.sut.Exists(ctx, NewHero, "1000")
 	require.NoError(s.T(), err)
 	require.True(s.T(), exists, "hero must exists")
 
 	hero.(*Hero).Name = "Hotel Delta"
 	hero.(*Hero).Type = "delta"
 	hero.(*Hero).Color = "orange"
-	updated, err := s.sut.Update(hero)
+	updated, err := s.sut.Update(ctx, hero)
 	require.NoError(s.T(), err)
 	logger.Info("[%s] document: %s", updated.ID(), updated.NAME())
 
-	err = s.sut.Delete(NewHero, "1000")
+	err = s.sut.Delete(ctx, NewHero, "1000")
 	require.NoError(s.T(), err)
 
 }
 
 func (s *DatastoreAdapterTestSuite) setDocumentFields() {
+	ctx := context.Background()
 
 	hero := NewHero1("1000", 1000, "Alpha Bravo", "beta", "black")
 	hero.(*Hero).Key = "marvell"
-	added, err := s.sut.Upsert(hero)
+	added, err := s.sut.Upsert(ctx, hero)
 	require.NoError(s.T(), err)
 	logger.Info("[%s] document: %s", added.ID(), added.NAME())
 
 	// Set field
-	err = s.sut.SetField(NewHero, "1000", "type", "gamma")
+	err = s.sut.SetField(ctx, NewHero, "1000", "type", "gamma")
 	require.NoError(s.T(), err)
 
 	// Set fields
@@ -153,19 +157,20 @@ func (s *DatastoreAdapterTestSuite) setDocumentFields() {
 	fields["color"] = "green"
 	fields["num"] = 998
 
-	err = s.sut.SetFields(NewHero, "1000", fields)
+	err = s.sut.SetFields(ctx, NewHero, "1000", fields)
 	require.NoError(s.T(), err)
 
-	err = s.sut.Delete(NewHero, "1000")
+	err = s.sut.Delete(ctx, NewHero, "1000")
 	require.NoError(s.T(), err)
 
 }
 
 func (s *DatastoreAdapterTestSuite) createDocuments(docId string) {
+	ctx := context.Background()
 
 	list := GetRandomListOfHeroes(100)
 	for _, h := range list {
-		added, err := s.sut.Insert(h)
+		added, err := s.sut.Insert(ctx, h)
 		require.NoError(s.T(), err)
 		logger.Info("[%s] document: %s", added.ID(), added.NAME())
 	}

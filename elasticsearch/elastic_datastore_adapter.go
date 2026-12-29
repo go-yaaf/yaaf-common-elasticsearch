@@ -5,21 +5,24 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
-	elastic "github.com/elastic/go-elasticsearch/v8"
-	"github.com/elastic/go-elasticsearch/v8/typedapi/core/search"
-	"github.com/elastic/go-elasticsearch/v8/typedapi/types"
-	"github.com/elastic/go-elasticsearch/v8/typedapi/types/enums/expandwildcard"
+	elastic "github.com/elastic/go-elasticsearch/v9"
+	"github.com/elastic/go-elasticsearch/v9/typedapi/core/search"
+	"github.com/elastic/go-elasticsearch/v9/typedapi/types"
+	"github.com/elastic/go-elasticsearch/v9/typedapi/types/enums/expandwildcard"
 
-	. "github.com/go-yaaf/yaaf-common/database"
-	. "github.com/go-yaaf/yaaf-common/entity"
+	"github.com/go-yaaf/yaaf-common/database"
+	"github.com/go-yaaf/yaaf-common/entity"
 	"github.com/go-yaaf/yaaf-common/logger"
 	"github.com/go-yaaf/yaaf-common/utils"
 )
@@ -27,24 +30,71 @@ import (
 const (
 	esDocNotFound = "not found"
 
+	// AGG_SUM is the aggregation name used for sum sub-aggregations.
 	AGG_SUM = "sum"
+	// AGG_AVG is the aggregation name used for average sub-aggregations.
 	AGG_AVG = "avg"
+	// AGG_MIN is the aggregation name used for minimum sub-aggregations.
 	AGG_MIN = "min"
+	// AGG_MAX is the aggregation name used for maximum sub-aggregations.
 	AGG_MAX = "max"
 )
 
+var (
+	errDocNotFound                     = errors.New(esDocNotFound)
+	_              database.IDatastore = (*ElasticStore)(nil)
+)
+
+// normalizeContext returns context.Background() when ctx is nil.
+func normalizeContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
 // region Elastic store definitions ------------------------------------------------------------------------------------
 
+// ElasticStore implements database.IDatastore backed by Elasticsearch.
 type ElasticStore struct {
 	tClient   *elastic.TypedClient // Typed Client
-	esClient  *elastic.Client      // Low level tClient (for bulk operations)
+	esClient  *elastic.Client      // Low level client (for bulk and count operations)
+	transport *http.Transport      // Owned HTTP transport for idle connection cleanup
 	url       string
-	URI       string
+	URI       string // Redacted connection URI safe for logging/inspection
+	rawURI    string // Unredacted connection URI retained internally for CloneDatastore
+	mu        sync.RWMutex
 	lastQuery string
 }
 
+// redactURI returns URI with any password replaced by "xxxxx".
+func redactURI(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return raw
+	}
+	return u.Redacted()
+}
+
+func (dbs *ElasticStore) setLastQuery(q string) {
+	dbs.mu.Lock()
+	dbs.lastQuery = q
+	dbs.mu.Unlock()
+}
+
+func (dbs *ElasticStore) getLastQuery() string {
+	dbs.mu.RLock()
+	q := dbs.lastQuery
+	dbs.mu.RUnlock()
+	return q
+}
+
 // Resolve index pattern from entity class name
-func indexPattern(ef EntityFactory, keys ...string) (pattern string) {
+func indexPattern(ef entity.EntityFactory, keys ...string) (pattern string) {
 	accountId := ""
 	if len(keys) > 0 {
 		accountId = keys[0]
@@ -67,41 +117,65 @@ func indexPatternFromTable(tableName string, keys ...string) (pattern string) {
 
 	if len(shard) == 0 {
 		return fmt.Sprintf("%s-*", table)
-	} else {
-		return fmt.Sprintf("%s-%s-*", table, shard)
 	}
+	return fmt.Sprintf("%s-%s-*", table, shard)
 }
 
 // Resolve index name from entity class name
-// Replace templates: {accountId}, {year}, {month}, {YYYY.MM}
+// Replace templates: {accountId}, {year}, {month}, {YYYY.MM}, {YYYY}, {MM}
 func indexName(table string, keys ...string) string {
-
 	accountId := ""
 	if len(keys) > 0 {
 		accountId = keys[0]
 	}
 
-	// Replace templates: {accountId}
-	index := strings.Replace(table, "{accountId}", accountId, -1)
+	now := time.Now()
+	year := now.Format("2006")
+	month := now.Format("01")
 
-	// Replace templates: {year}
-	index = strings.Replace(index, "{year}", time.Now().Format("2006"), -1)
-
-	// Replace templates: {month}
-	index = strings.Replace(index, "{month}", time.Now().Format("01"), -1)
-
-	// Replace templates: {YYYY}
-	index = strings.Replace(index, "{YYYY}", time.Now().Format("2006"), -1)
-
-	// Replace templates: {MM}
-	index = strings.Replace(index, "{MM}", time.Now().Format("01"), -1)
-
-	return index
+	replacer := strings.NewReplacer(
+		"{accountId}", accountId,
+		"{year}", year,
+		"{month}", month,
+		"{YYYY.MM}", year+"."+month,
+		"{YYYY}", year,
+		"{MM}", month,
+	)
+	return replacer.Replace(table)
 }
 
-// NewElasticStore factory method for elasticsearch data store
-func NewElasticStore(URI string) (db IDatastore, err error) {
+// newClonedTransport clones http.DefaultTransport when possible, or creates a
+// transport with Go standard-library default timeouts.
+func newClonedTransport() *http.Transport {
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+		return dt.Clone()
+	}
+	return &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+}
 
+// retryBackoff computes a race-free exponential backoff duration for the given retry attempt.
+func retryBackoff(i int) time.Duration {
+	b := backoff.NewExponentialBackOff()
+	d := b.NextBackOff()
+	for attempt := 1; attempt < i && attempt < 10; attempt++ {
+		d = b.NextBackOff()
+	}
+	return d
+}
+
+// NewElasticStore is a factory method that creates a new Elasticsearch IDatastore.
+func NewElasticStore(URI string) (db database.IDatastore, err error) {
 	// Get list of hosts
 	hosts := getHostsFromEnvironment()
 	user := ""
@@ -109,82 +183,97 @@ func NewElasticStore(URI string) (db IDatastore, err error) {
 
 	if len(hosts) == 0 {
 		hosts, user, pwd, err = parseElasticUrl(URI)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(hosts) == 0 {
+		return nil, errors.New("no elasticsearch hosts configured")
 	}
 
-	// Retry backoff
-	retryBackoff := backoff.NewExponentialBackOff()
+	transport := newClonedTransport()
 	clientConfig := elastic.Config{
 		Addresses: hosts,
 		Username:  user,
 		Password:  pwd,
+		Transport: transport,
 
-		// Retry on 429 TooManyRequests statuses
+		// Retry on 429 TooManyRequests and transient gateway statuses
 		RetryOnStatus: []int{502, 503, 504, 429},
 
-		// Configure the backoff function
-		RetryBackoff: func(i int) time.Duration {
-			if i == 1 {
-				retryBackoff.Reset()
-			}
-			return retryBackoff.NextBackOff()
-		},
+		// Race-free exponential backoff: each call computes its own backoff duration.
+		RetryBackoff: retryBackoff,
 
 		// Retry up to 5 attempts
 		MaxRetries: 5,
 	}
 
-	dataStore := &ElasticStore{url: hosts[0], URI: URI}
-
-	// Get es tClient for bulk operations
-	if esClient, er := elastic.NewClient(clientConfig); er != nil {
-		return nil, er
-	} else {
-		dataStore.esClient = esClient
+	dataStore := &ElasticStore{
+		url:       hosts[0],
+		URI:       redactURI(URI),
+		rawURI:    URI,
+		transport: transport,
 	}
 
-	// Get es tClient for bulk operations
-	if typedClient, er := elastic.NewTypedClient(clientConfig); er != nil {
+	// Get es client for bulk and count operations
+	esClient, er := elastic.NewClient(clientConfig)
+	if er != nil {
+		transport.CloseIdleConnections()
 		return nil, er
-	} else {
-		dataStore.tClient = typedClient
 	}
+	dataStore.esClient = esClient
+
+	// Get typed client for typed API operations
+	typedClient, er := elastic.NewTypedClient(clientConfig)
+	if er != nil {
+		transport.CloseIdleConnections()
+		return nil, er
+	}
+	dataStore.tClient = typedClient
+
 	return dataStore, nil
 }
 
-// Get elasticsearch hosts
+// Get elasticsearch hosts from ELASTICSEARCH_HOSTS environment variable.
 func getHostsFromEnvironment() []string {
-
-	result := make([]string, 0)
-
-	// First try ELASTICSEARCH_HOSTS environment variable
 	hosts := os.Getenv("ELASTICSEARCH_HOSTS")
-	if len(hosts) > 1 {
-		list := strings.Split(hosts, ",")
-		for _, host := range list {
-			result = append(result, fmt.Sprintf("https://%s", host))
-		}
-		if len(result) > 0 {
-			return result
-		}
+	if len(hosts) == 0 {
+		return nil
 	}
 
+	list := strings.Split(hosts, ",")
+	result := make([]string, 0, len(list))
+	for _, host := range list {
+		trimmed := strings.TrimSpace(host)
+		if len(trimmed) == 0 {
+			continue
+		}
+		lower := strings.ToLower(trimmed)
+		if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+			result = append(result, trimmed)
+		} else {
+			result = append(result, "https://"+trimmed)
+		}
+	}
 	return result
 }
 
-// Get elasticsearch hosts
-func parseElasticUrl(URI string) (hosts []string, user string, pwd string, error error) {
-
-	if len(URI) == 0 {
+// Parse elasticsearch connection URI.
+func parseElasticUrl(URI string) (hosts []string, user string, pwd string, err error) {
+	if len(strings.TrimSpace(URI)) == 0 {
 		URI = "elastic://localhost:9200"
 	}
 
-	uri, err := url.Parse(strings.TrimSpace(URI))
-	if err != nil {
-		return nil, "", "", err
+	uri, parseErr := url.Parse(strings.TrimSpace(URI))
+	if parseErr != nil {
+		return nil, "", "", parseErr
 	}
 
-	hostUrl := ""
 	host := uri.Host
+	if len(host) == 0 {
+		return nil, "", "", fmt.Errorf("missing host in elasticsearch URI")
+	}
+
 	schema := strings.ToLower(uri.Scheme)
 
 	if uri.User != nil {
@@ -192,20 +281,16 @@ func parseElasticUrl(URI string) (hosts []string, user string, pwd string, error
 		pwd, _ = uri.User.Password()
 	}
 
-	// If not found, try
-	if strings.HasPrefix(schema, "elastics") {
-		hostUrl = fmt.Sprintf("https://%s", host)
-	} else if strings.HasPrefix(schema, "elastic") {
-		hostUrl = fmt.Sprintf("https://%s", host)
-	} else if strings.HasPrefix(schema, "https") {
-		hostUrl = fmt.Sprintf("https://%s", host)
-	} else if strings.HasPrefix(schema, "http") {
-		hostUrl = fmt.Sprintf("https://%s", host)
-	} else {
+	var hostUrl string
+	switch schema {
+	case "elastics", "https":
+		hostUrl = "https://" + host
+	case "elastic", "http":
+		hostUrl = "http://" + host
+	default:
 		return nil, "", "", fmt.Errorf("unsupported elasticsearch schema: %s", schema)
 	}
 
-	// If not found, try localhost
 	return []string{hostUrl}, user, pwd, nil
 }
 
@@ -213,65 +298,96 @@ func parseElasticUrl(URI string) (hosts []string, user string, pwd string, error
 
 // region Factory and connectivity methods for Datastore ---------------------------------------------------------------
 
-// Ping tests database connectivity for retries number of time with time interval (in seconds) between retries
-func (dbs *ElasticStore) Ping(retries uint, interval uint) error {
+// Ping tests database connectivity for retries number of times with interval (in seconds) between retries.
+func (dbs *ElasticStore) Ping(ctx context.Context, retries uint, interval uint) error {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if retries == 0 {
+		retries = 1
+	}
 	if retries > 10 {
 		retries = 10
 	}
-
 	if interval > 60 {
 		interval = 60
 	}
 
-	for try := 1; try <= int(retries); try++ {
-		if res, err := dbs.tClient.Ping().Perform(context.Background()); err != nil {
+	duration := time.Second * time.Duration(interval)
+
+	for try := uint(1); try <= retries; try++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		res, err := dbs.tClient.Ping().Perform(ctx)
+		if res != nil && res.Body != nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
+			_ = res.Body.Close()
+		}
+
+		if err != nil {
 			logger.Warn("ping to elasticsearch failed: %s try %d of %d", err.Error(), try, retries)
+		} else if res != nil && res.StatusCode == http.StatusOK {
+			return nil
 		} else {
-			if res.StatusCode == http.StatusOK {
-				return nil
+			logger.Warn("ping to elasticsearch failed, try %d of %d", try, retries)
+		}
+
+		if try < retries {
+			timer := time.NewTimer(duration)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
 			}
 		}
-		logger.Warn("ping to elasticsearch failed, try %d of %d", try, retries)
-
-		// time.Second
-		duration := time.Second * time.Duration(interval)
-		time.Sleep(duration)
 	}
 	return fmt.Errorf("could not establish elasticsearch connection to: %s", dbs.url)
 }
 
-// Close Datastore and free resources
+// Close closes idle connections held by the datastore's HTTP transport.
 func (dbs *ElasticStore) Close() error {
+	if dbs.transport != nil {
+		dbs.transport.CloseIdleConnections()
+	}
 	return nil
 }
 
-// CloneDatastore Returns a clone (copy) of the instance
-func (dbs *ElasticStore) CloneDatastore() (IDatastore, error) {
-	return NewElasticStore(dbs.URI)
+// CloneDatastore returns a new ElasticStore instance configured with the same URI.
+func (dbs *ElasticStore) CloneDatastore() (database.IDatastore, error) {
+	return NewElasticStore(dbs.rawURI)
 }
 
 //endregion
 
 // region Datastore Basic CRUD methods ----------------------------------------------------------------------------
 
-// Get a single entity by ID
-func (dbs *ElasticStore) Get(factory EntityFactory, entityID string, keys ...string) (Entity, error) {
+// Get retrieves a single entity by ID.
+func (dbs *ElasticStore) Get(ctx context.Context, factory entity.EntityFactory, entityID string, keys ...string) (entity.Entity, error) {
+	ctx = normalizeContext(ctx)
 	pattern := indexPattern(factory, keys...)
 	entity := factory()
 
-	if data, _, err := dbs.get(pattern, entityID); err != nil {
+	data, _, _, _, err := dbs.get(ctx, pattern, entityID)
+	if err != nil {
 		return nil, err
-	} else {
-		if jer := json.Unmarshal(data, &entity); jer != nil {
-			return nil, jer
-		} else {
-			return entity, nil
-		}
 	}
+	if jer := json.Unmarshal(data, &entity); jer != nil {
+		return nil, jer
+	}
+	return entity, nil
 }
 
-// List gets multiple entities by IDs
-func (dbs *ElasticStore) List(factory EntityFactory, entityIDs []string, keys ...string) ([]Entity, error) {
+// List retrieves multiple entities by IDs.
+func (dbs *ElasticStore) List(ctx context.Context, factory entity.EntityFactory, entityIDs []string, keys ...string) ([]entity.Entity, error) {
+	ctx = normalizeContext(ctx)
+	if len(entityIDs) == 0 {
+		return []entity.Entity{}, nil
+	}
 
 	pattern := indexPattern(factory, keys...)
 	size := 10000
@@ -287,12 +403,15 @@ func (dbs *ElasticStore) List(factory EntityFactory, entityIDs []string, keys ..
 		Index(pattern).
 		ExpandWildcards(expandwildcard.All).
 		AllowNoIndices(true).
-		Request(req).Do(context.Background())
+		Request(req).Do(ctx)
 	if err != nil {
 		return nil, ElasticError(err)
 	}
+	if res == nil {
+		return []entity.Entity{}, nil
+	}
 
-	result := make([]Entity, 0)
+	result := make([]entity.Entity, 0, len(res.Hits.Hits))
 	for _, hit := range res.Hits.Hits {
 		entity := factory()
 		if jer := json.Unmarshal(hit.Source_, &entity); jer == nil {
@@ -303,153 +422,158 @@ func (dbs *ElasticStore) List(factory EntityFactory, entityIDs []string, keys ..
 	return result, nil
 }
 
-// Exists checks if entity exists by ID
-func (dbs *ElasticStore) Exists(factory EntityFactory, entityID string, keys ...string) (bool, error) {
+// Exists checks if an entity exists by ID.
+func (dbs *ElasticStore) Exists(ctx context.Context, factory entity.EntityFactory, entityID string, keys ...string) (bool, error) {
+	ctx = normalizeContext(ctx)
 	pattern := indexPattern(factory, keys...)
-	return dbs.exists(pattern, entityID)
+	return dbs.exists(ctx, pattern, entityID)
 }
 
-// Insert a new entity
-func (dbs *ElasticStore) Insert(entity Entity) (Entity, error) {
-	index := indexName(entity.TABLE(), entity.KEY())
-	if _, err := dbs.tClient.Index(index).Id(entity.ID()).Request(entity).Do(context.Background()); err != nil {
+// Insert indexes a new entity.
+func (dbs *ElasticStore) Insert(ctx context.Context, ent entity.Entity) (entity.Entity, error) {
+	ctx = normalizeContext(ctx)
+	index := indexName(ent.TABLE(), ent.KEY())
+	if _, err := dbs.tClient.Index(index).Id(ent.ID()).Request(ent).Do(ctx); err != nil {
 		return nil, ElasticError(err)
-	} else {
-		return entity, nil
 	}
+	return ent, nil
 }
 
-// Update an existing entity only if document exists
-func (dbs *ElasticStore) Update(entity Entity) (Entity, error) {
-	// Validate that document exists
-	pattern := indexPatternFromTable(entity.TABLE(), entity.KEY())
-	if _, index, err := dbs.get(pattern, entity.ID()); err != nil {
-		return nil, fmt.Errorf("document: %s does not exists in index pattern: %s", entity.ID(), pattern)
-	} else {
-		if _, er := dbs.tClient.Index(index).Id(entity.ID()).Request(entity).Do(context.Background()); er != nil {
-			return nil, ElasticError(er)
-		} else {
-			return entity, nil
+// Update updates an existing entity only if the document exists, using optimistic concurrency control.
+func (dbs *ElasticStore) Update(ctx context.Context, ent entity.Entity) (entity.Entity, error) {
+	ctx = normalizeContext(ctx)
+	pattern := indexPatternFromTable(ent.TABLE(), ent.KEY())
+	_, index, seqNo, primaryTerm, err := dbs.get(ctx, pattern, ent.ID())
+	if err != nil {
+		if errors.Is(err, errDocNotFound) {
+			return nil, fmt.Errorf("document: %s does not exist in index pattern: %s", ent.ID(), pattern)
 		}
+		return nil, err
 	}
+	req := dbs.tClient.Index(index).Id(ent.ID()).Request(ent)
+	if seqNo != nil && primaryTerm != nil {
+		req = req.IfSeqNo(strconv.FormatInt(*seqNo, 10)).IfPrimaryTerm(strconv.FormatInt(*primaryTerm, 10))
+	}
+	if _, er := req.Do(ctx); er != nil {
+		return nil, ElasticError(er)
+	}
+	return ent, nil
 }
 
-// Upsert update entity or create it if it does not exist
-func (dbs *ElasticStore) Upsert(entity Entity) (Entity, error) {
-	// Validate that document exists
-	pattern := indexPatternFromTable(entity.TABLE(), entity.KEY())
-	index := indexName(entity.TABLE(), entity.KEY())
+// Upsert updates an entity if it exists, or creates it if it does not.
+func (dbs *ElasticStore) Upsert(ctx context.Context, ent entity.Entity) (entity.Entity, error) {
+	ctx = normalizeContext(ctx)
+	pattern := indexPatternFromTable(ent.TABLE(), ent.KEY())
+	index := indexName(ent.TABLE(), ent.KEY())
 
-	if _, idx, err := dbs.get(pattern, entity.ID()); err == nil {
+	if _, idx, _, _, err := dbs.get(ctx, pattern, ent.ID()); err == nil {
 		index = idx
+	} else if !errors.Is(err, errDocNotFound) {
+		return nil, err
 	}
 
-	if _, err := dbs.tClient.Index(index).Id(entity.ID()).Request(entity).Do(context.Background()); err != nil {
+	if _, err := dbs.tClient.Index(index).Id(ent.ID()).Request(ent).Do(ctx); err != nil {
 		return nil, ElasticError(err)
-	} else {
-		return entity, nil
 	}
+	return ent, nil
 }
 
-// Delete entity by id and shard (key)
-func (dbs *ElasticStore) Delete(factory EntityFactory, entityID string, keys ...string) error {
-
+// Delete removes an entity by ID and shard (key).
+func (dbs *ElasticStore) Delete(ctx context.Context, factory entity.EntityFactory, entityID string, keys ...string) error {
+	ctx = normalizeContext(ctx)
 	pattern := indexPattern(factory, keys...)
-	if _, index, err := dbs.get(pattern, entityID); err != nil {
+	_, index, _, _, err := dbs.get(ctx, pattern, entityID)
+	if err != nil {
 		return err
-	} else {
-		if ok, er := dbs.tClient.Delete(index, entityID).IsSuccess(context.Background()); er != nil {
-			return er
-		} else {
-			if !ok {
-				return fmt.Errorf("delete dcument: %s from index: %s success result is false", entityID, index)
-			}
-		}
+	}
+	ok, er := dbs.tClient.Delete(index, entityID).IsSuccess(ctx)
+	if er != nil {
+		return ElasticError(er)
+	}
+	if !ok {
+		return fmt.Errorf("delete document: %s from index: %s success result is false", entityID, index)
 	}
 	return nil
 }
 
-// SetField update a single field of the document in a single transaction (eliminates the need to fetch - change - update)
-func (dbs *ElasticStore) SetField(factory EntityFactory, entityID string, field string, value any, keys ...string) (err error) {
-	fields := make(map[string]any)
-	fields[field] = value
-	return dbs.SetFields(factory, entityID, fields, keys...)
+// SetField updates a single field of the document atomically using the Elasticsearch Update API.
+func (dbs *ElasticStore) SetField(ctx context.Context, factory entity.EntityFactory, entityID string, field string, value any, keys ...string) (err error) {
+	fields := map[string]any{field: value}
+	return dbs.SetFields(ctx, factory, entityID, fields, keys...)
 }
 
-// SetFields update some fields of the document in a single transaction (eliminates the need to fetch - change - update)
-func (dbs *ElasticStore) SetFields(factory EntityFactory, entityID string, fields map[string]any, keys ...string) (err error) {
-
-	entity, fe := dbs.Get(factory, entityID, keys...)
-	if fe != nil {
-		return fe
+// SetFields updates multiple fields of the document atomically using the Elasticsearch partial Update API.
+func (dbs *ElasticStore) SetFields(ctx context.Context, factory entity.EntityFactory, entityID string, fields map[string]any, keys ...string) (err error) {
+	ctx = normalizeContext(ctx)
+	pattern := indexPattern(factory, keys...)
+	_, index, _, _, err := dbs.get(ctx, pattern, entityID)
+	if err != nil {
+		return err
 	}
-
-	// convert entity to Json
-	js, fe := utils.JsonUtils().ToJson(entity)
-	if fe != nil {
-		return fe
+	if len(fields) == 0 {
+		return nil
 	}
-
-	// set fields
-	for k, v := range fields {
-		js[k] = v
+	if _, er := dbs.tClient.Update(index, entityID).Doc(fields).Do(ctx); er != nil {
+		return ElasticError(er)
 	}
-
-	toSet, fe := utils.JsonUtils().FromJson(factory, js)
-	if fe != nil {
-		return fe
-	}
-
-	_, fe = dbs.Update(toSet)
-	return fe
+	return nil
 }
 
-// Query is a factory method for query builder Utility
-func (dbs *ElasticStore) Query(factory EntityFactory) IQuery {
+// Query is a factory method that returns a new IQuery builder for the given entity factory.
+func (dbs *ElasticStore) Query(factory entity.EntityFactory) database.IQuery {
 	return &elasticDatastoreQuery{
 		dbs:        dbs,
 		factory:    factory,
-		allFilters: make([][]QueryFilter, 0),
-		anyFilters: make([][]QueryFilter, 0),
-		ascOrders:  make([]any, 0),
-		descOrders: make([]any, 0),
-		callbacks:  make([]func(in Entity) Entity, 0),
+		allFilters: make([][]database.QueryFilter, 0),
+		anyFilters: make([][]database.QueryFilter, 0),
+		ascOrders:  make([]string, 0),
+		descOrders: make([]string, 0),
+		callbacks:  make([]func(in entity.Entity) entity.Entity, 0),
 		limit:      100,
 		page:       0,
 	}
 }
 
-// String returns the last query DSL
+// String returns the last query DSL executed on this store.
 func (dbs *ElasticStore) String() string {
-	return dbs.lastQuery
+	return dbs.getLastQuery()
 }
 
 // endregion
 
 // region Datastore Index methods --------------------------------------------------------------------------------------
 
-// IndexExists tests if index exists
-func (dbs *ElasticStore) IndexExists(indexName string) bool {
-	if exists, err := dbs.tClient.Indices.Exists(indexName).IsSuccess(context.Background()); err != nil {
+// IndexExists reports whether the named index exists.
+func (dbs *ElasticStore) IndexExists(ctx context.Context, indexName string) bool {
+	ctx = normalizeContext(ctx)
+	exists, err := dbs.tClient.Indices.Exists(indexName).IsSuccess(ctx)
+	if err != nil {
 		return false
-	} else {
-		return exists
 	}
+	return exists
 }
 
-// CreateIndex creates an index (without mapping)
-func (dbs *ElasticStore) CreateIndex(indexName string) (string, error) {
-	// Create index
-	if res, err := dbs.tClient.Indices.Create(indexName).Do(context.Background()); err != nil {
+// CreateIndex creates an index without explicit field mapping.
+func (dbs *ElasticStore) CreateIndex(ctx context.Context, indexName string) (string, error) {
+	ctx = normalizeContext(ctx)
+	res, err := dbs.tClient.Indices.Create(indexName).Do(ctx)
+	if err != nil {
 		return "", ElasticError(err)
-	} else {
-		return res.Index, nil
 	}
+	return res.Index, nil
 }
 
-// CreateEntityIndex creates an index of entity and add entity field mapping
-func (dbs *ElasticStore) CreateEntityIndex(factory EntityFactory, key string) (string, error) {
-	idxName := factory().TABLE()
+// CreateEntityIndex creates an index template with entity field mappings and creates the index.
+func (dbs *ElasticStore) CreateEntityIndex(ctx context.Context, factory entity.EntityFactory, key string) (string, error) {
+	ctx = normalizeContext(ctx)
+	if factory == nil {
+		return "", errors.New("entity factory is nil")
+	}
+	ent := factory()
+	if ent == nil {
+		return "", errors.New("entity factory returned nil")
+	}
+	idxName := ent.TABLE()
 
 	// Create index template
 	indexTemplate, err := dbs.createEntityIndexTemplate(factory)
@@ -457,12 +581,11 @@ func (dbs *ElasticStore) CreateEntityIndex(factory EntityFactory, key string) (s
 		return "", err
 	}
 	tmplName := idxName
-	if strings.Contains(tmplName, "{") {
-		idx := strings.Index(tmplName, "{")
-		tmplName = fmt.Sprintf("%s", tmplName[:idx])
+	if idx := strings.Index(tmplName, "{"); idx >= 0 {
+		tmplName = tmplName[:idx]
 	}
 
-	res, er := dbs.tClient.Indices.PutIndexTemplate(tmplName).Raw(strings.NewReader(indexTemplate)).Do(context.Background())
+	res, er := dbs.tClient.Indices.PutIndexTemplate(tmplName).Raw(strings.NewReader(indexTemplate)).Do(ctx)
 	if er != nil {
 		return "", ElasticError(er)
 	}
@@ -470,21 +593,28 @@ func (dbs *ElasticStore) CreateEntityIndex(factory EntityFactory, key string) (s
 
 	// Create index
 	idxName = indexName(idxName, key)
-	return dbs.CreateIndex(idxName)
+	return dbs.CreateIndex(ctx, idxName)
 }
 
-// ListIndices returns a list of all indices matching the pattern
-func (dbs *ElasticStore) ListIndices(pattern string) (map[string]int, error) {
-
-	resp, err := dbs.tClient.Cat.Indices().Do(context.Background())
+// ListIndices returns a map of index names to document counts matching the pattern.
+func (dbs *ElasticStore) ListIndices(ctx context.Context, pattern string) (map[string]int, error) {
+	ctx = normalizeContext(ctx)
+	resp, err := dbs.tClient.Cat.Indices().Do(ctx)
 	if err != nil {
 		return nil, ElasticError(err)
 	}
-	result := make(map[string]int)
+	result := make(map[string]int, len(resp))
 	for _, idx := range resp {
+		if idx.Index == nil {
+			continue
+		}
 		index := *idx.Index
 		if utils.StringUtils().WildCardMatch(index, pattern) {
-			if count, er := strconv.Atoi(idx.DocsCount); er != nil {
+			if idx.DocsCount == nil {
+				result[index] = 0
+				continue
+			}
+			if count, er := strconv.Atoi(*idx.DocsCount); er != nil {
 				result[index] = 0
 			} else {
 				result[index] = count
@@ -494,85 +624,91 @@ func (dbs *ElasticStore) ListIndices(pattern string) (map[string]int, error) {
 	return result, nil
 }
 
-// DropIndex drops an index
-func (dbs *ElasticStore) DropIndex(indexName string) (ack bool, err error) {
-	return dbs.tClient.Indices.Delete(indexName).IsSuccess(context.Background())
+// DropIndex deletes the named index.
+func (dbs *ElasticStore) DropIndex(ctx context.Context, indexName string) (ack bool, err error) {
+	ctx = normalizeContext(ctx)
+	ack, err = dbs.tClient.Indices.Delete(indexName).IsSuccess(ctx)
+	if err != nil {
+		return false, ElasticError(err)
+	}
+	return ack, nil
 }
 
-// Internal Get a single entity by ID
-func (dbs *ElasticStore) get(pattern, entityID string) ([]byte, string, error) {
+// Internal Get a single entity by ID along with its index, sequence number, and primary term.
+func (dbs *ElasticStore) get(ctx context.Context, pattern, entityID string) ([]byte, string, *int64, *int64, error) {
 	req := &search.Request{
 		Query: &types.Query{
 			Ids: &types.IdsQuery{Values: []string{entityID}},
 		},
 	}
 
-	res, err := dbs.tClient.Search().Index(pattern).ExpandWildcards(expandwildcard.All).Request(req).Do(context.Background())
+	res, err := dbs.tClient.Search().
+		Index(pattern).
+		ExpandWildcards(expandwildcard.All).
+		Request(req).
+		SeqNoPrimaryTerm(true).
+		Do(ctx)
 	if err != nil {
-		return nil, "", ElasticError(err)
+		return nil, "", nil, nil, ElasticError(err)
 	}
-	if res.Hits.Total.Value <= 0 {
-		return nil, "", errors.New(esDocNotFound)
+	if res == nil || len(res.Hits.Hits) == 0 {
+		return nil, "", nil, nil, errDocNotFound
 	}
 
 	hit := res.Hits.Hits[0]
-	return hit.Source_, hit.Index_, nil
+	return hit.Source_, hit.Index_, hit.SeqNo_, hit.PrimaryTerm_, nil
 }
 
 // Internal Exists checks if entity exists by ID
-func (dbs *ElasticStore) exists(pattern, entityID string) (bool, error) {
-	if _, index, err := dbs.get(pattern, entityID); err != nil {
-		if err.Error() == esDocNotFound {
+func (dbs *ElasticStore) exists(ctx context.Context, pattern, entityID string) (bool, error) {
+	_, index, _, _, err := dbs.get(ctx, pattern, entityID)
+	if err != nil {
+		if errors.Is(err, errDocNotFound) {
 			return false, nil
-		} else {
-			return false, err
 		}
-	} else {
-		return len(index) > 0, nil
+		return false, err
 	}
+	return len(index) > 0, nil
 }
 
 //endregion
 
 // region Datastore native operations ----------------------------------------------------------------------------------
 
-// ExecuteQuery Execute native KQL query
-func (dbs *ElasticStore) ExecuteQuery(source string, query string, _ ...any) ([]Json, error) {
-	// TODO: use template engine to inject arguments into query placeholders
-
+// ExecuteQuery executes a native Elasticsearch JSON query and returns matching documents or aggregations.
+func (dbs *ElasticStore) ExecuteQuery(ctx context.Context, source string, query string, _ ...any) ([]entity.Json, error) {
+	ctx = normalizeContext(ctx)
 	r := strings.NewReader(query)
 
 	if len(source) == 0 {
 		source = "*"
 	}
 
-	res, err := dbs.tClient.Search().Index(source).Raw(r).Do(context.Background())
+	res, err := dbs.tClient.Search().Index(source).Raw(r).Do(ctx)
 	if err != nil {
 		return nil, ElasticError(err)
 	}
-
-	results := make([]Json, 0)
+	if res == nil {
+		return []entity.Json{}, nil
+	}
 
 	// If it is aggregated query, return list of aggregations
 	if len(res.Aggregations) > 0 {
-		result := make(map[string]any)
+		result := make(entity.Json, len(res.Aggregations))
 		for k, v := range res.Aggregations {
 			result[k] = v
 		}
-		results = append(results, result)
-		return results, nil
+		return []entity.Json{result}, nil
 	}
 
 	// If it is a standard query, iterate over the Hits:
-	if len(res.Hits.Hits) > 0 {
-		for _, hit := range res.Hits.Hits {
-			result := Json{}
-			if jer := json.Unmarshal(hit.Source_, &result); jer != nil {
-				return nil, jer
-			} else {
-				results = append(results, result)
-			}
+	results := make([]entity.Json, 0, len(res.Hits.Hits))
+	for _, hit := range res.Hits.Hits {
+		result := entity.Json{}
+		if jer := json.Unmarshal(hit.Source_, &result); jer != nil {
+			return nil, jer
 		}
+		results = append(results, result)
 	}
 	return results, nil
 }

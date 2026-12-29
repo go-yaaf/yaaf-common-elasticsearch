@@ -2,6 +2,7 @@
 package test
 
 import (
+	"context"
 	"github.com/go-yaaf/yaaf-common/logger"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
@@ -31,7 +32,7 @@ func (s *DatastoreBulkTestSuite) SetupSuite() {
 	require.NoError(s.T(), err)
 	s.sut = datastore
 
-	err = s.sut.Ping(5, 2)
+	err = s.sut.Ping(context.Background(), 5, 2)
 	require.NoError(s.T(), err)
 }
 
@@ -49,7 +50,7 @@ func (s *DatastoreBulkTestSuite) TestBulkInsertDocuments() {
 
 func (s *DatastoreBulkTestSuite) bulkInsertDocuments() {
 	list := GetRandomListOfHeroes(1000)
-	total, err := s.sut.BulkInsert(list)
+	total, err := s.sut.BulkInsert(context.Background(), list)
 	require.NoError(s.T(), err)
 	logger.Info("%d documents added", total)
 }

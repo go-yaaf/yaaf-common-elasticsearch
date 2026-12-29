@@ -2,6 +2,7 @@
 package test
 
 import (
+	"context"
 	"fmt"
 	es "github.com/go-yaaf/yaaf-common-elasticsearch/elasticsearch"
 	. "github.com/go-yaaf/yaaf-common/database"
@@ -32,7 +33,7 @@ func (s *DatastoreQueryAggregationsTestSuite) SetupSuite() {
 	require.NoError(s.T(), err)
 	s.sut = datastore
 
-	err = s.sut.Ping(5, 2)
+	err = s.sut.Ping(context.Background(), 5, 2)
 	require.NoError(s.T(), err)
 
 	//s.createEntityIndex()
@@ -40,7 +41,7 @@ func (s *DatastoreQueryAggregationsTestSuite) SetupSuite() {
 }
 
 func (s *DatastoreQueryAggregationsTestSuite) createEntityIndex() {
-	idxName, err := s.sut.CreateEntityIndex(NewHero, "disney")
+	idxName, err := s.sut.CreateEntityIndex(context.Background(), NewHero, "disney")
 	require.NoError(s.T(), err)
 	fmt.Println(idxName)
 }
@@ -54,7 +55,7 @@ func (s *DatastoreQueryAggregationsTestSuite) TearDownSuite() {
 
 func (s *DatastoreQueryAggregationsTestSuite) bulkInsertDocuments() {
 	list := GetRandomListOfHeroes(10000)
-	total, err := s.sut.BulkInsert(list)
+	total, err := s.sut.BulkInsert(context.Background(), list)
 	require.NoError(s.T(), err)
 	logger.Info("%d documents added", total)
 
@@ -64,11 +65,12 @@ func (s *DatastoreQueryAggregationsTestSuite) bulkInsertDocuments() {
 
 func (s *DatastoreQueryAggregationsTestSuite) removeAllIndices() {
 	// List indices
-	indices, err := s.sut.ListIndices("hero-*")
+	ctx := context.Background()
+	indices, err := s.sut.ListIndices(ctx, "hero-*")
 	require.NoError(s.T(), err)
 
 	for name := range indices {
-		ok, er := s.sut.DropIndex(name)
+		ok, er := s.sut.DropIndex(ctx, name)
 		require.NoError(s.T(), er)
 		require.True(s.T(), ok)
 	}
@@ -93,42 +95,44 @@ func (s *DatastoreQueryAggregationsTestSuite) TestQuery() {
 }
 
 func (s *DatastoreQueryAggregationsTestSuite) singleValueAggregation() {
+	ctx := context.Background()
 
-	total, err := s.sut.Query(NewHero).MatchAll(F("key").Eq("a")).Aggregation("strength", "count")
+	total, err := s.sut.Query(NewHero).MatchAll(F("key").Eq("a")).Aggregation(ctx, "strength", "count")
 	require.NoError(s.T(), err)
 	fmt.Println(total, "total count")
 
-	total, err = s.sut.Query(NewHero).MatchAll(F("color").Eq("black")).Aggregation("strength", "count", "a")
+	total, err = s.sut.Query(NewHero).MatchAll(F("color").Eq("black")).Aggregation(ctx, "strength", "count", "a")
 	require.NoError(s.T(), err)
 	fmt.Println(total, "total black in key=a")
 
-	total, err = s.sut.Query(NewHero).MatchAll(F("color").Eq("black")).Aggregation("strength", "avg")
+	total, err = s.sut.Query(NewHero).MatchAll(F("color").Eq("black")).Aggregation(ctx, "strength", "avg")
 	require.NoError(s.T(), err)
 	fmt.Println(total, "average strength of black")
 
-	total, err = s.sut.Query(NewHero).MatchAll(F("color").Eq("black")).Aggregation("strength", "min")
+	total, err = s.sut.Query(NewHero).MatchAll(F("color").Eq("black")).Aggregation(ctx, "strength", "min")
 	require.NoError(s.T(), err)
 	fmt.Println(total, "min strength of black")
 
-	total, err = s.sut.Query(NewHero).MatchAll(F("color").Eq("black")).Aggregation("strength", "max")
+	total, err = s.sut.Query(NewHero).MatchAll(F("color").Eq("black")).Aggregation(ctx, "strength", "max")
 	require.NoError(s.T(), err)
 	fmt.Println(total, "max strength of black")
 
-	total, err = s.sut.Query(NewHero).MatchAll(F("color").Eq("black")).Aggregation("strength", "sum")
+	total, err = s.sut.Query(NewHero).MatchAll(F("color").Eq("black")).Aggregation(ctx, "strength", "sum")
 	require.NoError(s.T(), err)
 	fmt.Println(total, "sum strength of black")
 
 }
 
 func (s *DatastoreQueryAggregationsTestSuite) groupCountAggregation() {
-	result, total, err := s.sut.Query(NewHero).MatchAll(F("key").Eq("a")).GroupCount("color")
+	ctx := context.Background()
+	result, total, err := s.sut.Query(NewHero).MatchAll(F("key").Eq("a")).GroupCount(ctx, "color")
 	require.NoError(s.T(), err)
 	for k, v := range result {
 		fmt.Println(k, ": ", v)
 	}
 	fmt.Println(total)
 
-	result, total, err = s.sut.Query(NewHero).MatchAll(F("key").Eq("a")).GroupCount("brain")
+	result, total, err = s.sut.Query(NewHero).MatchAll(F("key").Eq("a")).GroupCount(ctx, "brain")
 	require.NoError(s.T(), err)
 	for k, v := range result {
 		fmt.Println(k, ": ", v)
@@ -137,14 +141,15 @@ func (s *DatastoreQueryAggregationsTestSuite) groupCountAggregation() {
 }
 
 func (s *DatastoreQueryAggregationsTestSuite) groupAggregation() {
-	result, total, err := s.sut.Query(NewHero).MatchAll(F("key").Eq("a")).GroupAggregation("brain", "sum")
+	ctx := context.Background()
+	result, total, err := s.sut.Query(NewHero).MatchAll(F("key").Eq("a")).GroupAggregation(ctx, "brain", "sum")
 	require.NoError(s.T(), err)
 	for k, v := range result {
 		fmt.Println(k, ": ", v)
 	}
 	fmt.Println(total)
 
-	result, total, err = s.sut.Query(NewHero).MatchAll(F("key").Eq("a")).GroupAggregation("num", "avg")
+	result, total, err = s.sut.Query(NewHero).MatchAll(F("key").Eq("a")).GroupAggregation(ctx, "num", "avg")
 	require.NoError(s.T(), err)
 	for k, v := range result {
 		fmt.Println(k, ": ", v)
@@ -153,7 +158,7 @@ func (s *DatastoreQueryAggregationsTestSuite) groupAggregation() {
 }
 
 func (s *DatastoreQueryAggregationsTestSuite) countHistogram() {
-	result, total, err := s.sut.Query(NewHero).MatchAll(F("key").Eq("a")).Histogram("color", "count", "createdOn", time.Hour*24*7)
+	result, total, err := s.sut.Query(NewHero).MatchAll(F("key").Eq("a")).Histogram(context.Background(), "color", "count", "createdOn", time.Hour*24*7)
 	require.NoError(s.T(), err)
 	fmt.Println(total)
 	for k, v := range result {
@@ -167,7 +172,7 @@ func (s *DatastoreQueryAggregationsTestSuite) countHistogramAuto() {
 	result, total, err := s.sut.Query(NewHero).
 		MatchAll(F("key").Eq("a")).
 		Limit(3).
-		Histogram("color", "count", "createdOn", 0)
+		Histogram(context.Background(), "color", "count", "createdOn", 0)
 	require.NoError(s.T(), err)
 	fmt.Println(total)
 	for k, v := range result {
@@ -178,7 +183,7 @@ func (s *DatastoreQueryAggregationsTestSuite) countHistogramAuto() {
 func (s *DatastoreQueryAggregationsTestSuite) sumHistogram() {
 
 	q := s.sut.Query(NewHero)
-	result, total, err := q.MatchAll(F("key").Eq("a")).Histogram("brain", es.AGG_SUM, "createdOn", time.Hour*24)
+	result, total, err := q.MatchAll(F("key").Eq("a")).Histogram(context.Background(), "brain", es.AGG_SUM, "createdOn", time.Hour*24)
 	require.NoError(s.T(), err)
 
 	str := q.ToString()
@@ -191,7 +196,7 @@ func (s *DatastoreQueryAggregationsTestSuite) sumHistogram() {
 }
 
 func (s *DatastoreQueryAggregationsTestSuite) minHistogram() {
-	result, total, err := s.sut.Query(NewHero).MatchAll(F("key").Eq("a")).Histogram("brain", es.AGG_MIN, "createdOn", time.Hour*24)
+	result, total, err := s.sut.Query(NewHero).MatchAll(F("key").Eq("a")).Histogram(context.Background(), "brain", es.AGG_MIN, "createdOn", time.Hour*24)
 	require.NoError(s.T(), err)
 	for k, v := range result {
 		fmt.Println(k, " Min: ", v)
@@ -200,7 +205,7 @@ func (s *DatastoreQueryAggregationsTestSuite) minHistogram() {
 }
 
 func (s *DatastoreQueryAggregationsTestSuite) maxHistogram() {
-	result, total, err := s.sut.Query(NewHero).MatchAll(F("key").Eq("a")).Histogram("brain", es.AGG_MAX, "createdOn", time.Hour*24)
+	result, total, err := s.sut.Query(NewHero).MatchAll(F("key").Eq("a")).Histogram(context.Background(), "brain", es.AGG_MAX, "createdOn", time.Hour*24)
 	require.NoError(s.T(), err)
 	for k, v := range result {
 		fmt.Println(k, " Max: ", v)
@@ -209,7 +214,7 @@ func (s *DatastoreQueryAggregationsTestSuite) maxHistogram() {
 }
 
 func (s *DatastoreQueryAggregationsTestSuite) avgHistogram() {
-	result, total, err := s.sut.Query(NewHero).MatchAll(F("key").Eq("a")).Histogram("brain", es.AGG_AVG, "createdOn", time.Hour*24)
+	result, total, err := s.sut.Query(NewHero).MatchAll(F("key").Eq("a")).Histogram(context.Background(), "brain", es.AGG_AVG, "createdOn", time.Hour*24)
 	require.NoError(s.T(), err)
 	for k, v := range result {
 		fmt.Println(k, " Avg: ", v)
@@ -223,7 +228,7 @@ func (s *DatastoreQueryAggregationsTestSuite) nativeQuery() {
 
 	kql := `{"aggregations":{"0":{"aggregations":{"sum":{"sum":{"field":"score"}}},"date_histogram":{"field":"createdOn","fixed_interval":"1d"}}},"query":{"bool":{"filter":[{"term":{"ruleType":{"value":"1"}}}]}},"size":0}`
 
-	res, err := s.sut.ExecuteQuery("", kql)
+	res, err := s.sut.ExecuteQuery(context.Background(), "", kql)
 	require.NoError(s.T(), err)
 
 	require.NotNilf(s.T(), res, "result is empty")

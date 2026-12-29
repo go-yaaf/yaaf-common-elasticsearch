@@ -1,6 +1,6 @@
 # GO-YAAF Elasticsearch Middleware
 
-![Project status](https://img.shields.io/badge/version-1.2-green.svg)
+![Project status](https://img.shields.io/badge/version-1.3-green.svg)
 [![Build](https://github.com/go-yaaf/yaaf-common-elasticsearch/actions/workflows/build.yml/badge.svg)](https://github.com/go-yaaf/yaaf-common-elasticsearch/actions/workflows/build.yml)
 [![Coverage Status](https://coveralls.io/repos/go-yaaf/yaaf-common-elasticsearch/badge.svg?branch=main&service=github)](https://coveralls.io/github/go-yaaf/yaaf-common-elasticsearch?branch=main)
 [![Go Report Card](https://goreportcard.com/badge/github.com/go-yaaf/yaaf-common-elasticsearch)](https://goreportcard.com/report/github.com/go-yaaf/yaaf-common-elasticsearch)
@@ -28,11 +28,11 @@ To add the library to your project, use `go get`:
 go get -v -t github.com/go-yaaf/yaaf-common-elasticsearch
 ```
 
-**Important:** This library is compatible with Elasticsearch version 8.x. Due to breaking changes in later versions of the official Go client, you must ensure that your `go.mod` file specifies version `v8.10.1` for `github.com/elastic/go-elasticsearch/v8`.
+This library uses the latest official Go client (`github.com/elastic/go-elasticsearch/v9`) for compatibility with Elasticsearch 9.x.
 
 ```go
 require (
-    github.com/elastic/go-elasticsearch/v8 v8.10.1
+    github.com/elastic/go-elasticsearch/v9 v9.6.0
 )
 ```
 
@@ -108,7 +108,7 @@ hero.(*Hero).Name = "SuperMan"
 hero.(*Hero).SuperPals = []string{"batman", "wonder-woman"}
 hero.(*Hero).Id = "superman"
 
-if _, err := adapter.Insert(hero); err != nil {
+if _, err := adapter.Insert(ctx, hero); err != nil {
     // Handle error
 }
 ```
@@ -118,7 +118,7 @@ if _, err := adapter.Insert(hero); err != nil {
 Retrieve a document by its ID using the `Get` method.
 
 ```go
-if result, err := adapter.Get("superman"); err != nil {
+if result, err := adapter.Get(ctx, NewHero, "superman"); err != nil {
     // Handle error
 } else {
     // Use the retrieved hero
@@ -131,12 +131,12 @@ if result, err := adapter.Get("superman"); err != nil {
 To update an existing document, use the `Update` method.
 
 ```go
-hero, err := adapter.Get("superman")
+hero, err := adapter.Get(ctx, NewHero, "superman")
 if err != nil {
     // Handle error
 }
 hero.(*Hero).Name = "The Flash"
-if _, err := adapter.Update(hero); err != nil {
+if _, err := adapter.Update(ctx, hero); err != nil {
     // Handle error
 }
 ```
@@ -146,10 +146,8 @@ if _, err := adapter.Update(hero); err != nil {
 Remove a document from the index using the `Delete` method.
 
 ```go
-if ok, err := adapter.Delete(NewHero, "superman"); err != nil {
+if err := adapter.Delete(ctx, NewHero, "superman"); err != nil {
     // Handle error
-} else if ok {
-    // Deletion was successful
 }
 ```
 
@@ -162,7 +160,7 @@ The library includes a query builder to create flexible search queries.
 Create a query to find documents matching specific criteria.
 
 ```go
-if list, total, er := adapter.Query(NewHero).Find(); er != nil {
+if list, total, er := adapter.Query(NewHero).Find(ctx); er != nil {
     fmt.Println(er.Error())
     return
 } else {
@@ -177,8 +175,8 @@ You can create more complex queries using `Or`, `Not`, and other operators.
 ```go
 if list, total, er := adapter.Query(NewHero).
 	MatchAll(
-		database.F("name").Eq("superman")
-		).Find(); er != nil {
+		database.F("name").Eq("superman"),
+	).Find(ctx); er != nil {
     fmt.Println(er.Error())
     return
 } else {

@@ -2,6 +2,7 @@
 package test
 
 import (
+	"context"
 	"fmt"
 	es "github.com/go-yaaf/yaaf-common-elasticsearch/elasticsearch"
 	. "github.com/go-yaaf/yaaf-common/database"
@@ -32,7 +33,7 @@ func (s *DatastoreQueryHistogramTestSuite) SetupSuite() {
 	require.NoError(s.T(), err)
 	s.sut = datastore
 
-	err = s.sut.Ping(5, 2)
+	err = s.sut.Ping(context.Background(), 5, 2)
 	require.NoError(s.T(), err)
 
 	//s.createEntityIndex()
@@ -40,7 +41,7 @@ func (s *DatastoreQueryHistogramTestSuite) SetupSuite() {
 }
 
 func (s *DatastoreQueryHistogramTestSuite) createEntityIndex() {
-	idxName, err := s.sut.CreateEntityIndex(NewHero, "disney")
+	idxName, err := s.sut.CreateEntityIndex(context.Background(), NewHero, "disney")
 	require.NoError(s.T(), err)
 	fmt.Println(idxName)
 }
@@ -54,7 +55,7 @@ func (s *DatastoreQueryHistogramTestSuite) TearDownSuite() {
 
 func (s *DatastoreQueryHistogramTestSuite) bulkInsertDocuments() {
 	list := GetRandomListOfHeroes(10000)
-	total, err := s.sut.BulkInsert(list)
+	total, err := s.sut.BulkInsert(context.Background(), list)
 	require.NoError(s.T(), err)
 	logger.Info("%d documents added", total)
 
@@ -64,11 +65,12 @@ func (s *DatastoreQueryHistogramTestSuite) bulkInsertDocuments() {
 
 func (s *DatastoreQueryHistogramTestSuite) removeAllIndices() {
 	// List indices
-	indices, err := s.sut.ListIndices("hero-*")
+	ctx := context.Background()
+	indices, err := s.sut.ListIndices(ctx, "hero-*")
 	require.NoError(s.T(), err)
 
 	for name := range indices {
-		ok, er := s.sut.DropIndex(name)
+		ok, er := s.sut.DropIndex(ctx, name)
 		require.NoError(s.T(), er)
 		require.True(s.T(), ok)
 	}
@@ -88,7 +90,7 @@ func (s *DatastoreQueryHistogramTestSuite) countColorHistogram2D() {
 
 	result, total, err := s.sut.Query(NewHero).
 		MatchAll(F("key").Eq("a")).
-		Histogram2D("num", "avg", "color", "createdOn", 24*time.Hour)
+		Histogram2D(context.Background(), "num", "avg", "color", "createdOn", 24*time.Hour)
 	require.NoError(s.T(), err)
 	fmt.Println(total)
 
@@ -104,7 +106,7 @@ func (s *DatastoreQueryHistogramTestSuite) countNumHistogram2D() {
 
 	result, total, err := s.sut.Query(NewHero).
 		MatchAll(F("key").Eq("a")).
-		Histogram2D("num", "count", "type", "createdOn", 24*time.Hour)
+		Histogram2D(context.Background(), "num", "count", "type", "createdOn", 24*time.Hour)
 	require.NoError(s.T(), err)
 	fmt.Println(total)
 

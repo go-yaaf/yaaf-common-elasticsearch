@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	est "github.com/elastic/go-elasticsearch/v8/typedapi/types"
+	est "github.com/elastic/go-elasticsearch/v9/typedapi/types"
 )
 
 func TestIntervalConvert(t *testing.T) {
@@ -107,7 +107,7 @@ func processOperator(field string, groups map[string]*est.Query) {
 		q = est.NewQuery()
 		q.Nested = est.NewNestedQuery()
 		q.Nested.Path = path
-		q.Nested.Query = &est.Query{
+		q.Nested.Query = est.Query{
 			Bool: &est.BoolQuery{
 				Must: make([]est.Query, 0),
 			},

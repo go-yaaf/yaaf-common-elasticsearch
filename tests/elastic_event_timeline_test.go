@@ -2,6 +2,7 @@
 package test
 
 import (
+	"context"
 	"fmt"
 	es "github.com/go-yaaf/yaaf-common-elasticsearch/elasticsearch"
 	. "github.com/go-yaaf/yaaf-common/database"
@@ -46,7 +47,7 @@ func TestEventTimelineNoDimensions(t *testing.T) {
 	//query := datastore.Query(NewEvent).MatchAll(filters...)
 
 	query := datastore.Query(NewEvent).Range(timeField, from, to).MatchAll(filters...)
-	out, total, err := query.Histogram("", COUNT, timeField, interval)
+	out, total, err := query.Histogram(context.Background(), "", COUNT, timeField, interval)
 	require.NoError(t, err)
 
 	queryJson := query.ToString()
@@ -83,7 +84,7 @@ func TestEventTimelineWithDimensions(t *testing.T) {
 	//query := datastore.Query(NewEvent).MatchAll(filters...)
 
 	query := datastore.Query(NewEvent).Range(timeField, from, to).MatchAll(filters...)
-	out, total, err := query.Histogram2D("", COUNT, dimension, timeField, interval)
+	out, total, err := query.Histogram2D(context.Background(), "", COUNT, dimension, timeField, interval)
 	require.NoError(t, err)
 
 	queryJson := query.ToString()
@@ -100,7 +101,7 @@ func createDataSource() (IDatastore, error) {
 		return nil, err
 	}
 
-	if err = datastore.Ping(5, 2); err != nil {
+	if err = datastore.Ping(context.Background(), 5, 2); err != nil {
 		return nil, err
 	} else {
 		return datastore, nil

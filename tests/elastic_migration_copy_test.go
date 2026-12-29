@@ -2,6 +2,7 @@
 package test
 
 import (
+	"context"
 	"fmt"
 	es "github.com/go-yaaf/yaaf-common-elasticsearch/elasticsearch"
 	_ "github.com/go-yaaf/yaaf-common/database"
@@ -18,10 +19,11 @@ func TestMigration(t *testing.T) {
 
 	datastore, err := es.NewElasticStore(uri)
 	require.NoError(t, err)
-	err = datastore.Ping(5, 2)
+	ctx := context.Background()
+	err = datastore.Ping(ctx, 5, 2)
 	require.NoError(t, err)
 
-	indices, err := datastore.ListIndices("*")
+	indices, err := datastore.ListIndices(ctx, "*")
 	require.NoError(t, err)
 
 	i := 0

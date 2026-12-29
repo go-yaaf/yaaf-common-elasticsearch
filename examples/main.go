@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -50,8 +51,10 @@ func main() {
 	hero.(*Hero).SuperPals = []string{"batman", "wonder-woman"}
 	hero.(*Hero).Id = "superman"
 
+	ctx := context.Background()
+
 	// Step 3: Index the hero entity
-	if _, err = adapter.Insert(hero); err != nil {
+	if _, err = adapter.Insert(ctx, hero); err != nil {
 		fmt.Println(err.Error())
 		return
 	}
@@ -60,7 +63,7 @@ func main() {
 	time.Sleep(2 * time.Second)
 
 	// Step 4: Get the hero entity by id
-	if result, err := adapter.Get(NewHero, hero.ID()); err != nil {
+	if result, err := adapter.Get(ctx, NewHero, hero.ID()); err != nil {
 		fmt.Println(err.Error())
 		return
 	} else {
@@ -68,7 +71,7 @@ func main() {
 	}
 
 	// Step 5: Search for heroes
-	if list, total, er := adapter.Query(NewHero).Find(); er != nil {
+	if list, total, er := adapter.Query(NewHero).Find(ctx); er != nil {
 		fmt.Println(er.Error())
 		return
 	} else {
